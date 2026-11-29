@@ -932,7 +932,7 @@ namespace TSK_HostCom
                 strSql += modDefApp.CRLF + "      , " + modDateTime.SYSDATE_TO_CTM + " AS INS_TIME, WH_TYP, LUGG_NO, START_POS ";
                 strSql += modDefApp.CRLF + "      , START_LOCATION, DEST_POS, DEST_LOCATION, TURN, PRODUCT_ID, PRODUCT_SIZE    ";
                 strSql += modDefApp.CRLF + "      , JOB_TYP, BCR_TOP, BCR_BOTTOM, MES_WRITE_YN, CMD_STA, JOB_KIND, JOB_STATUS  ";
-                strSql += modDefApp.CRLF + "      , JOB_PRIORITY, MES_ERROR_CD, OD_LAST_PAGE, OD_LAST_USER , JOB_START_DT      ";
+                strSql += modDefApp.CRLF + "      , JOB_PRIORITY, MES_ERROR_CD, OD_LAST_PAGE, OD_LAST_USER , COALESCE(JOB_START_DT, INS_DT)      ";   // @.이력의 JOB_START_DT 에 작업 등록 시각(JOB_MST.INS_DT)을 남긴다. IO TASK 의 이력 기록과 같다. (2026-11-27)
                 strSql += modDefApp.CRLF + "      , " + modDateTime.SYSDATE + " AS INS_DT, 'HOST_TASK', REMARKS, TRAY_TYP      ";
                 strSql += modDefApp.CRLF + "      , TRAY_LEV, HS_TRACK_NO, SC_NO, DURATION_TIME, SYSTEM_BYTE, S6F12_RESPONSE   ";
                 strSql += modDefApp.CRLF + "      , S6F11_YON, CEID_NAME, FK_NO, AGING_TIME, PAIR_LUGG_NO, LOT_NO              ";

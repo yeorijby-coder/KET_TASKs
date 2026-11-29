@@ -34,6 +34,8 @@ namespace TSK_HostCom
         private System.Collections.Generic.Dictionary<string, int> m_dicScLastLugg = new System.Collections.Generic.Dictionary<string, int>();
         // @.크레인마다 마지막으로 상위에 보낸 상태 전문 본문. 지금 만든 본문과 다르면 바뀐 것으로 보고 보낸다. (2026-11-26)
         private System.Collections.Generic.Dictionary<string, string> m_dicScLastBody = new System.Collections.Generic.Dictionary<string, string>();
+        // @.작업대(C/V)마다 마지막으로 보낸 상태 값 "상태/작업번호/사이즈체크". 지금 값이 이것과 다르면 바로 보낸다. (2026-11-27)
+        private System.Collections.Generic.Dictionary<string, string> m_dicCvLastVal = new System.Collections.Generic.Dictionary<string, string>();
 		//SQL 문장
 		private string m_strSql;
 		//처리 건수 반환
@@ -1271,99 +1273,73 @@ namespace TSK_HostCom
             #endregion
             #region CV 상태값으로 인한 상위에 보낼 메세지 부분 구성
 
+            /*
+             * @.작업대도 "보낼 값이 마지막으로 보낸 것과 다르면" 바뀐 것으로 본다. (2026-11-27)
+             *
+             *   C/V 태스크는 화물감지 / 사이즈체크 / 준비 신호가 바뀔 때만 HOST_SEND_YN 을 'N' 으로 세운다. 작업번호(LUGG_NO_RD)가
+             *   바뀌는 것으로는 서지 않는다. 그런데 PLC 는 화물이 도착하면 화물감지를 먼저 켜고 작업번호를 조금 뒤에 올린다.
+             *   그 사이에 읽힌 값으로 "화물 있음 / 작업번호 0000" 이 한 번 나가고, 작업번호가 올라온 뒤에는 다시 보낼 계기가 없어
+             *   30초 정기 보고 때에야 "화물 있음 / 작업번호 7436" 이 나갔다. IMS 는 그 전문을 받고 나서야 다음 작업(입고)을 내린다.
+             *   (현장 2026-11-27 : 사이즈체크대 도착 뒤 입고 지시가 16 ~ 31초 늦었다. 이동 7436 -> 입고 2212, 7448 -> 2225, 7045 -> 2821.
+             *    세 건 모두 작업번호가 실린 상태 전문이 정기 보고로 나간 0.6 ~ 1.2초 뒤에 입고 지시가 왔다)
+             *   크레인에 2026-11-26 에 넣은 것과 같은 방법이다. ECS작업유무는 설비마다 조회가 들어 비교 값에서 뺐다.
+             */
+            int[] anCvStn = new int[iCnt];
+            int[] anCvSta = new int[iCnt];
+            int[] anCvLug = new int[iCnt];
+            int[] anCvSiz = new int[iCnt];
+            string[] asCvKey = new string[iCnt];
+            string[] asCvVal = new string[iCnt];
+            bool[] abCvSend = new bool[iCnt];
+
             bool bCvTemp = false;
-            string strCV_HOST_SEND_YN = "";
             for (int i = 0; i < iCnt; i++)
             {
-                strCV_HOST_SEND_YN = "" + m_BDb.dtMain.Rows[i]["HOST_SEND_YN"].ToString() == "" ? "0" : m_BDb.dtMain.Rows[i]["HOST_SEND_YN"].ToString();
+                System.Data.DataRow rowCv = m_BDb.dtMain.Rows[i];
+                GfCvStatusOf(rowCv, out anCvStn[i], out anCvSta[i], out anCvLug[i], out anCvSiz[i]);
+                asCvKey[i] = ("" + rowCv["WH_TYP"]).Trim() + "/" + ("" + rowCv["MC_NO"]).Trim();
+                asCvVal[i] = anCvSta[i].ToString() + "/" + anCvLug[i].ToString() + "/" + anCvSiz[i].ToString();
 
-                if (strCV_HOST_SEND_YN == "N")      // CV TASK에서 수정했음!
+                bool bCvFlag = (("" + rowCv["HOST_SEND_YN"]).Trim() == "N");      // CV TASK 가 세운 표시
+                string strCvLast;
+                bool bCvValChanged;
+                lock (m_dicCvLastVal)
                 {
-                    bCvTemp = true;
-                    break;
+                    bCvValChanged = (!m_dicCvLastVal.TryGetValue(asCvKey[i], out strCvLast) || strCvLast != asCvVal[i]);
                 }
+                abCvSend[i] = (bCvFlag || bCvValChanged);
+                if (abCvSend[i])
+                    bCvTemp = true;
             }
 
             // 설비의 변경이 일어나지 않았을 경우 보고하지 않음 - 30초 마다 보고하는 부분을 제외하고...
-            if ((bTimeReport == false) && 
+            if ((bTimeReport == false) &&
                 ((bScTemp == false) && (bCvTemp == false)))
             {
                 return false;
             }
 
-            string strTemp2 = "";
-
-            int nCvStatus = 0;
-
-            string strSTO_READY_RD = "";
-            string strSTN_KIND = "";
-            string strMC_NO = "";
-            string strMC_NO_NM = "";
-
-
             string strMC_NO_LIST = "'0'";
+            // @.이번 묶음에 넣은 작업대. 큐에 넣으면 "마지막으로 보낸 값" 으로 적고, 전송이 실패하면 지워 다음에 다시 보내게 한다.
+            System.Collections.Generic.List<string> lstCvSentKey = new System.Collections.Generic.List<string>();
+            System.Collections.Generic.List<string> lstCvSentVal = new System.Collections.Generic.List<string>();
 
-            int nStoStnCnt = 0;
             for (int iii = 0; iii < iCnt; iii++)        // 전체 작업대 갯수만큼
             {
-                nCvStatus = 0;
-
-                strSTO_READY_RD = "" + m_BDb.dtMain.Rows[iii]["STO_READY_RD"].ToString() == "" ? "0" : m_BDb.dtMain.Rows[iii]["STO_READY_RD"].ToString();
-                strSTN_KIND = "" + m_BDb.dtMain.Rows[iii]["STN_KIND"].ToString() == "" ? "0" : m_BDb.dtMain.Rows[iii]["STN_KIND"].ToString();
-                strMC_NO = "" + m_BDb.dtMain.Rows[iii]["MC_NO"].ToString() == "" ? "0" : m_BDb.dtMain.Rows[iii]["MC_NO"].ToString();
-                strMC_NO_NM = "" + m_BDb.dtMain.Rows[iii]["MC_NO_NM"].ToString() == "" ? "0" : m_BDb.dtMain.Rows[iii]["MC_NO_NM"].ToString();
-                
-                // @.변경 보고는 바뀐 작업대만 (2026-11-23)
-                if (bPartial && ("" + m_BDb.dtMain.Rows[iii]["HOST_SEND_YN"]).Trim() != "N")
+                // @.변경 보고는 바뀐 작업대만 (2026-11-23). 정기 보고는 전체.
+                if (bPartial && !abCvSend[iii])
                     continue;
+
+                string strMC_NO = ("" + m_BDb.dtMain.Rows[iii]["MC_NO"]).Trim();
+                if (strMC_NO == "") strMC_NO = "0";
                 strMC_NO_LIST += ",'" + strMC_NO + "'";
-                /*
-                 * @.상태값 (원본 GetCvStoWorkingStatus / GetCvRetWorkingStatus / GetCvWorkingStationStatus / GetCvPickingStationStatus)
-                 *   입고대만(STN_KIND&3 == 1) : 입고 준비(STO_READY_RD)
-                 *   그 밖의 출고대 / 입출고대 / 피킹대 : 화물감지 센서(SENSOR0_DATA_RD)
-                 *   예전에는 모든 작업대를 입고 준비 값으로만 보고해서 피킹대 / 출고대의 화물감지가 상위에 올라가지 않았다.
-                 */
-                int nKindVal = 0; int.TryParse(strSTN_KIND.Trim(), out nKindVal);
-                bool bStoOnly = ((nKindVal & 3) == 1);
-                string strHostStnNo = ("" + m_BDb.dtMain.Rows[iii]["HOST_STN_NO"]).Trim();
-                bool bPalletMagazine = (strHostStnNo == "207");                 // 팔레트 매거진 : 입고 준비, 사이즈 0
-                bool bSizeChecker = (strHostStnNo == "205" || strHostStnNo == "206" || strHostStnNo == "209" ||
-                                     strHostStnNo == "214" || strHostStnNo == "215");
-                bool bPickingStn = (strHostStnNo == "200" || strHostStnNo == "201" || strHostStnNo == "202" ||
-                                    strHostStnNo == "203" || strHostStnNo == "212" || strHostStnNo == "213");
-                if (bPalletMagazine) bStoOnly = true;
-                else if (bSizeChecker || bPickingStn) bStoOnly = false;         // 화물감지 센서로 보고
-                string strSensor = ("" + m_BDb.dtMain.Rows[iii]["SENSOR0_DATA_RD"]).Trim();
-                if (bStoOnly ? (strSTO_READY_RD == "1") : (strSensor == "1"))
-                {
-                    nCvStatus = 1;
-                }
-                // @.사이즈체크 : 센서 워드 비트 10(저) / 11(고). 고가 우선 -> 2, 저 -> 1, 없으면 0 (원본과 같다)
-                int nCvSize = 0;
-                if (bPalletMagazine) nCvSize = 0;
-                else if (("" + m_BDb.dtMain.Rows[iii]["SZ_CHK_HIGH_RD"]).Trim() == "1") nCvSize = 2;
-                else if (("" + m_BDb.dtMain.Rows[iii]["SZ_CHK_LOW_RD"]).Trim() == "1") nCvSize = 1;
-
-                /*
-                 * @.C/V 는 장비분류 2, 장비번호는 작업대 번호.
-                 *   원본은 ConvertPositionToCustom(트랙번호) 로 작업대 번호를 구한다.
-                 *   여기서는 그 매칭을 CV_DATA.HOST_STN_NO 에 두었으므로 그것을 쓰고,
-                 *   아직 매칭이 없으면 예전처럼 MC_NO 로 대신한다.
-                 */
-                string strHostStn = m_BDb.dtMain.Rows[iii]["HOST_STN_NO"].ToString().Trim();
-                if (strHostStn.Length == 0) strHostStn = strMC_NO;
-
-                int nCvStn = 0;  int.TryParse(strHostStn, out nCvStn);
-                int nCvLugg = 0; int.TryParse(m_BDb.dtMain.Rows[iii]["LUGG_NO_RD"].ToString().Trim(), out nCvLugg);
 
                 // @.여기서 DB 를 다시 조회하면 m_BDb.dtMain 이 교체되어
                 //   다음 회차의 Rows[iii] 가 사라진다. 값만 모아 두고 루프 뒤에서 만든다.
-                lstCvPending.Add(new object[] { nCvStn, nCvStatus, nCvLugg,
-                                                modDefApp.GsWhDefOf(m_BDb.dtMain.Rows[iii]["WH_TYP"].ToString()), nCvSize });
-
-                strTempFrame = string.Format("{0:0}", nCvStatus);
-
-                strTemp2 += strTempFrame;
+                lstCvPending.Add(new object[] { anCvStn[iii], anCvSta[iii], anCvLug[iii],
+                                                modDefApp.GsWhDefOf(m_BDb.dtMain.Rows[iii]["WH_TYP"].ToString()), anCvSiz[iii] });
+                lstCvSentKey.Add(asCvKey[iii]);
+                lstCvSentVal.Add(asCvVal[iii]);
             }
             #endregion
 
@@ -1410,6 +1386,11 @@ namespace TSK_HostCom
                 for (int nKey = 0; nKey < lstScSentKey.Count; nKey++)
                     m_dicScLastBody[lstScSentKey[nKey]] = lstScSentBody[nKey];
             }
+            lock (m_dicCvLastVal)
+            {
+                for (int nKey = 0; nKey < lstCvSentKey.Count; nKey++)
+                    m_dicCvLastVal[lstCvSentKey[nKey]] = lstCvSentVal[nKey];
+            }
 
             string strMcListForAck = strMC_NO_LIST;
             string strScListForAck = strScSentList;
@@ -1426,7 +1407,7 @@ namespace TSK_HostCom
                     if (nStatusRemain == 0)
                     {
                         m_bStatusInFlight = false;
-                        if (!bStatusAllOk) StatusForgetScBody(lstScSentKey);
+                        if (!bStatusAllOk) { StatusForgetScBody(lstScSentKey); StatusForgetCvVal(lstCvSentKey); }
                         if (bPartial)
                         {
                             if (!bStatusAllOk) StatusMarkSent(strScListForAck, strMcListForAck, "N");   // 못 보냈다 : 다음에 다시
@@ -1439,7 +1420,7 @@ namespace TSK_HostCom
                 {
                     // 연결이 끊겨 넣지 못했다. 이미 넣은 것의 콜백은 실패로 끝난다. 못 넣은 나머지는 세지 않는다.
                     bStatusAllOk = false;
-                    StatusForgetScBody(lstScSentKey);
+                    { StatusForgetScBody(lstScSentKey); StatusForgetCvVal(lstCvSentKey); }
                     nStatusRemain -= (lstStatusFrame.Count - nFrame);
                     if (nStatusRemain <= 0)
                     {
@@ -1455,6 +1436,65 @@ namespace TSK_HostCom
             #endregion
 
             return true;
+        }
+
+        // 전송하지 못한 작업대의 "마지막으로 보낸 값" 을 지운다. 다음 바퀴에 다시 보낸다. (2026-11-27)
+        private void StatusForgetCvVal(System.Collections.Generic.List<string> lstKey)
+        {
+            try
+            {
+                lock (m_dicCvLastVal)
+                {
+                    for (int i = 0; i < lstKey.Count; i++)
+                        m_dicCvLastVal.Remove(lstKey[i]);
+                }
+            }
+            catch { }
+        }
+
+        /*
+         * GfCvStatusOf :: 작업대 한 줄(CV_DATA)에서 상위에 보고할 값을 뽑는다. (작업대 번호 / 상태 / 작업번호 / 사이즈체크)
+         *
+         *   상태값 (원본 GetCvStoWorkingStatus / GetCvRetWorkingStatus / GetCvWorkingStationStatus / GetCvPickingStationStatus)
+         *     입고대만(STN_KIND&3 == 1) : 입고 준비(STO_READY_RD)
+         *     그 밖의 출고대 / 입출고대 / 피킹대 : 화물감지 센서(SENSOR0_DATA_RD)
+         *     예전에는 모든 작업대를 입고 준비 값으로만 보고해서 피킹대 / 출고대의 화물감지가 상위에 올라가지 않았다.
+         *   사이즈체크 : 센서 워드 비트 10(저) / 11(고). 고가 우선 -> 2, 저 -> 1, 없으면 0 (원본과 같다)
+         *   작업대 번호 : C/V 는 장비분류 2, 장비번호는 작업대 번호. 원본은 ConvertPositionToCustom(트랙번호) 로 구한다.
+         *     여기서는 그 매칭을 CV_DATA.HOST_STN_NO 에 두었으므로 그것을 쓰고, 아직 매칭이 없으면 MC_NO 로 대신한다.
+         *   (GetStatusReport 의 작업대 루프 안에 있던 것을 2026-11-27 에 그대로 옮겼다. 바뀐 작업대를 고를 때와 보낼 때 같은 값을 쓰려고)
+         */
+        private void GfCvStatusOf(System.Data.DataRow row, out int nCvStn, out int nCvStatus, out int nCvLugg, out int nCvSize)
+        {
+            nCvStatus = 0;
+
+            string strSTO_READY_RD = ("" + row["STO_READY_RD"]) == "" ? "0" : ("" + row["STO_READY_RD"]);
+            string strSTN_KIND = ("" + row["STN_KIND"]) == "" ? "0" : ("" + row["STN_KIND"]);
+            string strMC_NO = ("" + row["MC_NO"]) == "" ? "0" : ("" + row["MC_NO"]);
+
+            int nKindVal = 0; int.TryParse(strSTN_KIND.Trim(), out nKindVal);
+            bool bStoOnly = ((nKindVal & 3) == 1);
+            string strHostStnNo = ("" + row["HOST_STN_NO"]).Trim();
+            bool bPalletMagazine = (strHostStnNo == "207");                 // 팔레트 매거진 : 입고 준비, 사이즈 0
+            bool bSizeChecker = (strHostStnNo == "205" || strHostStnNo == "206" || strHostStnNo == "209" ||
+                                 strHostStnNo == "214" || strHostStnNo == "215");
+            bool bPickingStn = (strHostStnNo == "200" || strHostStnNo == "201" || strHostStnNo == "202" ||
+                                strHostStnNo == "203" || strHostStnNo == "212" || strHostStnNo == "213");
+            if (bPalletMagazine) bStoOnly = true;
+            else if (bSizeChecker || bPickingStn) bStoOnly = false;         // 화물감지 센서로 보고
+            string strSensor = ("" + row["SENSOR0_DATA_RD"]).Trim();
+            if (bStoOnly ? (strSTO_READY_RD == "1") : (strSensor == "1"))
+                nCvStatus = 1;
+
+            nCvSize = 0;
+            if (bPalletMagazine) nCvSize = 0;
+            else if (("" + row["SZ_CHK_HIGH_RD"]).Trim() == "1") nCvSize = 2;
+            else if (("" + row["SZ_CHK_LOW_RD"]).Trim() == "1") nCvSize = 1;
+
+            string strHostStn = strHostStnNo;
+            if (strHostStn.Length == 0) strHostStn = strMC_NO;
+            nCvStn = 0;  int.TryParse(strHostStn.Trim(), out nCvStn);
+            nCvLugg = 0; int.TryParse(("" + row["LUGG_NO_RD"]).Trim(), out nCvLugg);
         }
 
         // 전송하지 못한 크레인의 "마지막으로 보낸 본문" 을 지운다. 다음 바퀴에 다시 보낸다. (2026-11-26)
