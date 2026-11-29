@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
@@ -147,6 +147,10 @@ namespace TSK_COMM_IOSCH
                     if (!DBReopen()) Thread.Sleep(3000);
                     continue;
                 }
+
+                // @.IO_SCH 가 돌고 있다고 EQP_MST(EQP_TYP 'SCH') 에 2초마다 적는다. Client 하단의 SCH 단추가 본다. (2026-11-27)
+                //   층과 무관한 일이라 공통 스레드가 맡는다. ENV_IOSCH.INI [SCH] ALIVE_REPORT=Y 일 때만 적는다.
+                HeartBeatEqpMst();
 
                 try
                 {

@@ -2055,7 +2055,7 @@ namespace TSK_COMM_IOSCH
                 strSql += CRLF + "      , WH_TYP, LUGG_NO, START_POS, START_LOCATION, DEST_POS, DEST_LOCATION                   ";
                 strSql += CRLF + "      , TURN, PRODUCT_ID, PRODUCT_SIZE, JOB_TYP, BCR_TOP, BCR_BOTTOM, MES_WRITE_YN            ";
                 strSql += CRLF + "      , CMD_STA, JOB_KIND, JOB_STATUS, JOB_PRIORITY, MES_ERROR_CD, OD_LAST_PAGE, OD_LAST_USER ";
-                strSql += CRLF + "      , JOB_START_DT, " + DbLang.SYSDATE + ", 'IO_TASK', REMARKS, TRAY_TYP, TRAY_LEV, HS_TRACK_NO, SC_NO    ";
+                strSql += CRLF + "      , COALESCE(JOB_START_DT, INS_DT), " + DbLang.SYSDATE + ", 'IO_TASK', REMARKS, TRAY_TYP, TRAY_LEV, HS_TRACK_NO, SC_NO    ";   // @.이력의 JOB_START_DT 에 작업 등록 시각(JOB_MST.INS_DT)을 남긴다. 이력의 INS_DT 는 이 줄을 넣은 시각이라 등록 시각이 따로 없었다. Client 의 입출고 이력이 [99]신규 의 시작 시간으로 쓴다. (2026-11-27)
                 strSql += CRLF + "      , DURATION_TIME, SYSTEM_BYTE, S6F12_RESPONSE, S6F11_YON, CEID_NAME, FK_NO, AGING_TIME   ";
                 strSql += CRLF + "      , PAIR_LUGG_NO, LOT_NO, ITEM_INFO, ITEM_INFO2   ";
                 strSql += CRLF + "   FROM JOB_MST                       ";
@@ -3269,7 +3269,7 @@ namespace TSK_COMM_IOSCH
                 strSql += CRLF + "      , WH_TYP, LUGG_NO, START_POS, START_LOCATION, DEST_POS, DEST_LOCATION                   ";
                 strSql += CRLF + "      , TURN, PRODUCT_ID, PRODUCT_SIZE, JOB_TYP, BCR_TOP, BCR_BOTTOM, MES_WRITE_YN            ";
                 strSql += CRLF + "      , CMD_STA, JOB_KIND, JOB_STATUS, JOB_PRIORITY, MES_ERROR_CD, OD_LAST_PAGE, OD_LAST_USER ";
-                strSql += CRLF + "      , JOB_START_DT, " + DbLang.SYSDATE + ", 'IO_TASK', REMARKS, TRAY_TYP, TRAY_LEV, HS_TRACK_NO, SC_NO    ";
+                strSql += CRLF + "      , COALESCE(JOB_START_DT, INS_DT), " + DbLang.SYSDATE + ", 'IO_TASK', REMARKS, TRAY_TYP, TRAY_LEV, HS_TRACK_NO, SC_NO    ";   // @.이력의 JOB_START_DT 에 작업 등록 시각(JOB_MST.INS_DT)을 남긴다. 이력의 INS_DT 는 이 줄을 넣은 시각이라 등록 시각이 따로 없었다. Client 의 입출고 이력이 [99]신규 의 시작 시간으로 쓴다. (2026-11-27)
                 strSql += CRLF + "      , DURATION_TIME, SYSTEM_BYTE, S6F12_RESPONSE, S6F11_YON, CEID_NAME, FK_NO, AGING_TIME   ";
                 strSql += CRLF + "      , PAIR_LUGG_NO, LOT_NO, ITEM_INFO, ITEM_INFO2   ";
                 strSql += CRLF + "   FROM JOB_MST                       ";
@@ -5334,6 +5334,56 @@ namespace TSK_COMM_IOSCH
         protected bool CHECK_RET_LANE_READY(string strWH_TYP, string strMC_NO)
         {
             return CHECK_LANE_FREE(strWH_TYP, strMC_NO, strMC_NO);
+        }
+
+        /*
+         * HeartBeatEqpMst :: IO_SCH 가 돌고 있다고 EQP_MST 에 적는다. (2026-11-27)
+         *
+         *   Client 하단의 통신 확인 단추 "SCH" 가 EQP_MST (WH_TYP 10 / EQP_TYP 'SCH' / PLC_NO '01') 의 UPD_DT 를 보고
+         *   초록(돌고 있음) / 빨강(멈춤)을 정한다. HOST TASK 의 HeartBeatEqpMst 와 같은 방식이다.
+         *   공통 스레드(cThread_LOG 의 CommonBody, 화면의 "공통" 탭)의 주 반복문이 부른다.
+         *   그 반복문이 멈추거나 프로그램이 죽으면 시각이 더 갱신되지 않는다. (처음에는 1층 스케줄 스레드에 두었다가 같은 날 공통으로 옮겼다)
+         *   2초에 한 번만 쓴다. 행이 없으면 한 번 만든다(USE_YN 'N' : Client 의 EQP 설정 목록에는 나오지 않게).
+         *   여기서 나는 오류는 스케줄에 영향을 주지 않도록 삼킨다.
+         *
+         *   ENV_IOSCH.INI [SCH] ALIVE_REPORT = Y 일 때만 한다. 기본은 N(하지 않음). 2초마다 다시 읽으므로 켜 둔 채 값을 바꿔도 된다.
+         *   Client 쪽은 Ecs.ini [VIEW] SHOW_SCH_BUTTON = 1 이어야 SCH 단추가 보인다.
+         */
+        private DateTime m_dtSchHeartBeat = DateTime.MinValue;
+        private DateTime m_dtSchHeartIns  = DateTime.MinValue;
+        protected void HeartBeatEqpMst()
+        {
+            if ((DateTime.Now - m_dtSchHeartBeat).TotalSeconds < 2) return;
+            m_dtSchHeartBeat = DateTime.Now;
+            try
+            {
+                if (!cDefApi.GsGetIniYN("SCH", "ALIVE_REPORT", false)) return;   // 기본 N : 생존 표시를 남기지 않는다
+
+                string strSql = "";
+                strSql += CRLF + " UPDATE EQP_MST               ";
+                strSql += CRLF + "    SET CONNECTED_YN = 'Y'    ";
+                strSql += CRLF + "      , UPD_DT       = NOW()  ";
+                strSql += CRLF + "  WHERE WH_TYP  = '10'        ";
+                strSql += CRLF + "    AND EQP_TYP = 'SCH'       ";
+                strSql += CRLF + "    AND PLC_NO  = '01'        ";
+                _pBdb.mComMain.CommandType = CommandType.Text;
+                _pBdb.mComMain.Parameters.Clear();
+                int n = _pBdb.ExcuteNonQry(strSql);
+                if (n != 0) return;
+
+                // 행이 없다 - 만든다. 실패해도 1분에 한 번만 다시 해 본다.
+                if ((DateTime.Now - m_dtSchHeartIns).TotalSeconds < 60) return;
+                m_dtSchHeartIns = DateTime.Now;
+                strSql = "";
+                strSql += CRLF + " INSERT INTO EQP_MST (WH_TYP, EQP_TYP, PLC_NO, USE_YN, CONNECTED_YN, UPD_DT, REMARKS) ";
+                strSql += CRLF + " SELECT '10', 'SCH', '01', 'N', 'Y', NOW(), 'IO_SCH (WCS_IO_SCH) 생존 표시' ";
+                strSql += CRLF + "  WHERE NOT EXISTS (SELECT 1 FROM EQP_MST WHERE WH_TYP = '10' AND EQP_TYP = 'SCH' AND PLC_NO = '01') ";
+                _pBdb.mComMain.CommandType = CommandType.Text;
+                _pBdb.mComMain.Parameters.Clear();
+                if (_pBdb.ExcuteNonQry(strSql) > 0)
+                    MakeMsg("[SCH] EQP_MST 에 생존 표시 행(EQP_TYP 'SCH')을 만들었습니다.");
+            }
+            catch (Exception) { }
         }
 
         protected void RunSchFunc(SchFunc fn)
