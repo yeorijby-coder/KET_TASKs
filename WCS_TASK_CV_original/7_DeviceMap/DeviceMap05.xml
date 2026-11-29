@@ -21,10 +21,19 @@
 			<ByteL name="DestPos"/>
 			<ByteH name="JobType"/>
 		</Word>
-		<Word type="b" addr="D5n+2" name="SensorData">
-			<Bit name="ProductSensor" desc="D5n+2.0"/>
-			<Bit name="SizeChkLow" dbcol="SZ_CHK_LOW_RD" pos="10" hostRpt="1" desc="D5n+2.A"/>
-			<Bit name="SizeChkHigh" dbcol="SZ_CHK_HIGH_RD" pos="11" hostRpt="1" desc="D5n+2.B"/>
+		<Word type="b" addr="D5n+2" name="SensorData" desc="센서 IO 비트 0~11 (한국단자 복구 맵.xlsx 의 센서 IO 표, 구 ECS 센서 표시등 12개와 같은 순서. 2026-11-27 비트 1~9 추가). Bit 순서를 바꾸지 말 것 : CvSim 은 적힌 순서로, CV TASK 는 pos 로 비트 자리를 정한다">
+			<Bit name="ProductSensor" desc="화물감지 센서 동작 : D5n+2.0"/>
+			<Bit name="DiverterHsDown" dbcol="DEVERTER_HS_DOWN_RD" pos="1" desc="디버터 H/S 하강 : D5n+2.1"/>
+			<Bit name="DiverterHsUp" dbcol="DEVERTER_HS_UP_RD" pos="2" desc="디버터 H/S 상승 : D5n+2.2"/>
+			<Bit name="DoorOpen" dbcol="DOOR_STATUS_RD" pos="3" desc="DOOR 열림 감지 : D5n+2.3"/>
+			<Bit name="RgvLoad" dbcol="RGV_STA_LOAD_RD" pos="4" desc="RGV Loading / UnLoading 신호 : D5n+2.4"/>
+			<Bit name="ScPaPkPossible" dbcol="SC_PA_PK_POSSIBLE_RD" pos="5" desc="S/C 입출 가능 신호 : D5n+2.5"/>
+			<Bit name="DoorCloseReq" dbcol="DOOR_CLOSE_REQ_RD" pos="6" desc="DOOR 닫힘 요구중 : D5n+2.6"/>
+			<Bit name="DoorOpenReq" dbcol="DOOR_OPEN_REQ_RD" pos="7" desc="DOOR 열림 요구중 : D5n+2.7"/>
+			<Bit name="Motor1Run" dbcol="MTR1_RUN_RD" pos="8" desc="Motor 1 Run : D5n+2.8"/>
+			<Bit name="Motor2Run" dbcol="MTR2_RUN_RD" pos="9" desc="Motor 2 Run : D5n+2.9"/>
+			<Bit name="SizeChkLow" dbcol="SZ_CHK_LOW_RD" pos="10" hostRpt="1" desc="Size Check Low : D5n+2.A"/>
+			<Bit name="SizeChkHigh" dbcol="SZ_CHK_HIGH_RD" pos="11" hostRpt="1" desc="Size Check High : D5n+2.B"/>
 		</Word>
 		<Word type="W" addr="D5n+3" name="ErrorCode" />
 		<Word type="W" addr="D5n+4" name="D5n+4" />

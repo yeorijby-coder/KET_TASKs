@@ -8,6 +8,17 @@
 	<KeyWord name="D5n+4" parent="D5n+4"/>
 	
 	<KeyWord name="ProductSensor" parent="SensorData"/>
+	<KeyWord name="DiverterHsDown" parent="SensorData"/>
+	<KeyWord name="DiverterHsUp" parent="SensorData"/>
+	<KeyWord name="DoorOpen" parent="SensorData"/>
+	<KeyWord name="RgvLoad" parent="SensorData"/>
+	<KeyWord name="ScPaPkPossible" parent="SensorData"/>
+	<KeyWord name="DoorCloseReq" parent="SensorData"/>
+	<KeyWord name="DoorOpenReq" parent="SensorData"/>
+	<KeyWord name="Motor1Run" parent="SensorData"/>
+	<KeyWord name="Motor2Run" parent="SensorData"/>
+	<KeyWord name="SizeChkLow" parent="SensorData"/>
+	<KeyWord name="SizeChkHigh" parent="SensorData"/>
 
 	<KeyWord name="Auto" parent="StatusData"/>
 	<KeyWord name="StoStation" parent="StatusData">
