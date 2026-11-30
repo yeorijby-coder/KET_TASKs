@@ -3869,6 +3869,12 @@ namespace TSK_COMM_IOSCH
             public int StoPrev = 1;     // 입고 직전 랭크 (1 / 3)
             public int RetPrev = 2;     // 출고 직전 랭크 (2 / 4)
             public int DeferStart = 0;  // 양보를 시작한 시각 (TickCount). 0 = 양보 중 아님
+            // @.후보별 양보 시각 (TurnAllowedDb 가 쓴다. 인덱스는 TurnIdx). (2026-11-30)
+            //   전에는 DeferStart 하나를 호기의 모든 후보가 같이 썼다. 앞선 후보가 "지시해도 된다" 는 답을 받을 때마다 0 으로 돌아가서,
+            //   앞선 후보가 답만 받고 실제로는 지시하지 않는 동안(트윈 짝 대기 등)에는 TURN_DEFER_MAX_MS 가 끝내 차지 않았다.
+            public int[] DeferAt   = new int[4];   // 양보를 시작한 시각 (0 = 양보 중 아님)
+            public int[] DeferSeen = new int[4];   // 마지막으로 양보한 시각 (오래 끊겼다 다시 양보하면 처음부터 센다)
+            public string[] LastAsk = new string[4];   // 마지막으로 적은 판정 (IoTurn.log 에 바뀔 때만 적으려고)
             // 지금 지시할 일감이 "실제로 있는" 후보 표시 시각. 0=InvokeStoRank1, 1=STO 3, 2=RET 2, 3=RET 4 (TickCount, 0=없음)
             public int[] Pending = new int[4];
         }
@@ -3995,7 +4001,13 @@ namespace TSK_COMM_IOSCH
             }
             else
                 strSql += CRLF + "    AND DEST_POS IN (" + SqlInList(STN_1F_PLT) + ")            ";   // 1층으로 나갈 것만
-            strSql += CRLF + "  ORDER BY " + SQL_JOB_PRIORITY("") + " DESC, LUGG_NO      ";
+            // @.우선순위가 먼저다(큰 값 먼저). 우선순위가 같은 것끼리는 접수 순(INS_DT)으로 고른다. (2026-11-30)
+            //   기존 ECS 와 같다. (CJob::AddSort : 새 작업을 자기보다 우선순위가 낮은 작업 앞에 끼워 넣는다 = 같은 우선순위 안에서는 들어온 순서)
+            //   전에는 같은 우선순위 안에서 작업번호 순이었다. 상위가 내리는 작업번호는 접수 순서와 같지 않을 때가 있어,
+            //   나중에 접수된 작은 번호가 먼저 접수된 큰 번호보다 앞서 나갔다.
+            //   (현장 11-30 P-BOX : 상위가 3001 ~ 3005, 5976 ~ 6000, 3006 ~ 3018 순으로 내렸다. 모두 우선순위 100.
+            //    10:50:35 ~ 47 에 접수된 5989 ~ 6000 이 그 뒤에 접수된 3006 ~ 3018 에 밀려 36분 넘게 대기)
+            strSql += CRLF + "  ORDER BY " + SQL_JOB_PRIORITY("") + " DESC, INS_DT, LUGG_NO ";
             return strSql;
         }
 
@@ -4081,7 +4093,8 @@ namespace TSK_COMM_IOSCH
         }
 
         /// <summary>이 호기에 지금 지시할 수 있는 입고가 있는가. nRank : 1 = 1층, 3 = 3층</summary>
-        protected bool StoHasWork(string strWH_TYP, string strScNo, int nRank)
+        //   virtual : P-BOX 창고는 H/S 와 작업대가 달라 cThread_SCH_BOX 가 따로 본다. (2026-11-30)
+        protected virtual bool StoHasWork(string strWH_TYP, string strScNo, int nRank)
         {
             // 1층 입고 H/S 는 CV PLC 02 / 05, 3층은 03 / 06 에 있다. (StoHsCheck2 / 5 / 3 / 6 이 보는 PLC)
             string strPlc = (nRank == 1) ? "'02','05'" : "'03','06'";
@@ -4095,7 +4108,8 @@ namespace TSK_COMM_IOSCH
         }
 
         /// <summary>이 호기에 지금 지시할 수 있는 출고가 있는가. nRank : 2 = 1층, 4 = 3층</summary>
-        protected bool RetHasWork(string strWH_TYP, string strScNo, int nRank)
+        //   virtual : P-BOX 창고는 H/S 와 작업대가 달라 cThread_SCH_BOX 가 따로 본다. (2026-11-30)
+        protected virtual bool RetHasWork(string strWH_TYP, string strScNo, int nRank)
         {
             bool b3F = (nRank == 4);
 
@@ -4187,17 +4201,27 @@ namespace TSK_COMM_IOSCH
             {
                 CraneTurnState st = TurnState(strScNo);
                 int now = Environment.TickCount; if (now == 0) now = 1;
-                if (strBlocker == "") { st.DeferStart = 0; return true; }
-
-                if (st.DeferStart == 0)
+                // @.판정을 바뀔 때마다 적는다. (IoTurn.log, DISPATCH_LOG=Y 일 때만) GO = 지시해도 된다, WAIT = 앞선 후보에 양보
+                string strAsk = (strBlocker == "") ? "GO" : "WAIT " + strBlocker;
+                if (st.LastAsk[me] != strAsk)
                 {
-                    st.DeferStart = now;
+                    st.LastAsk[me] = strAsk;
+                    TurnLog(strScNo + " ASK " + (bStore ? "STO" : "RET") + nRank + " p=" + p + " (직전 " + strPrev + ") -> " + strAsk);
+                }
+
+                if (strBlocker == "") { st.DeferAt[me] = 0; return true; }
+
+                // 양보가 TURN_PENDING_MS 넘게 끊겼다가 다시 시작되면 처음부터 센다 (예전 양보 시각으로 바로 넘어가지 않게)
+                if (st.DeferAt[me] == 0 || unchecked(now - st.DeferSeen[me]) > TURN_PENDING_MS)
+                {
+                    st.DeferAt[me] = now;
                     TurnLog(strScNo + " DEFER " + (bStore ? "STO" : "RET") + nRank + " p=" + p + " (먼저 지시할 일감 있음: " + strBlocker + ", 직전 " + strPrev + ")");
                 }
-                if (unchecked(now - st.DeferStart) > TURN_DEFER_MAX_MS)
+                st.DeferSeen[me] = now;
+                if (unchecked(now - st.DeferAt[me]) > TURN_DEFER_MAX_MS)
                 {
                     TurnLog(strScNo + " GO_TIMEOUT " + (bStore ? "STO" : "RET") + nRank + " (" + strBlocker + " 가 " + TURN_DEFER_MAX_MS + "ms 넘게 안 나가 먼저 지시)");
-                    st.DeferStart = 0;
+                    st.DeferAt[me] = 0;
                     return true;
                 }
                 return false;
@@ -4212,7 +4236,7 @@ namespace TSK_COMM_IOSCH
                 if (!s_craneTurn.TryGetValue(strScNo, out s)) { s = new CraneTurnState(); s_craneTurn[strScNo] = s; }
                 if (bStore) { s.Prev = 1; s.StoPrev = nRank; } else { s.Prev = 2; s.RetPrev = nRank; }
                 s.DeferStart = 0;
-                for (int i = 0; i < 4; i++) s.Pending[i] = 0;   // 이 호기는 이제 일을 받았다 - 다음 점검에서 다시 표시한다
+                for (int i = 0; i < 4; i++) { s.Pending[i] = 0; s.DeferAt[i] = 0; s.DeferSeen[i] = 0; s.LastAsk[i] = null; }   // 이 호기는 이제 일을 받았다 - 다음 점검에서 다시 표시한다
                 TurnLog(strScNo + " DONE " + (bStore ? "STO" : "RET") + nRank);
             }
         }
@@ -4536,7 +4560,8 @@ namespace TSK_COMM_IOSCH
 
                 DataTable dtSto = _pBdb.mDtMain.Copy();
 
-                // @.구 ECS 처럼 호기마다 차례를 지킨다. (1층 입고 랭크 1 / 3층 입고 랭크 3. 그 밖(BOX 등)은 건드리지 않는다)
+                // @.구 ECS 처럼 호기마다 차례를 지킨다. (1층 입고 랭크 1 / 3층 입고 랭크 3)
+                //   P-BOX 입고도 랭크 1 로 들어온다(HSPOS_STO_BOX). 상대 쪽 일감은 cThread_SCH_BOX 의 RetHasWork 가 본다. (2026-11-30)
                 int nTurnRank = (strStoHsPos == "1") ? 1 : ((strStoHsPos == "3") ? 3 : 0);
                 if (nTurnRank > 0 && cDefApp.GM_SC_ALTERNATE)
                 {

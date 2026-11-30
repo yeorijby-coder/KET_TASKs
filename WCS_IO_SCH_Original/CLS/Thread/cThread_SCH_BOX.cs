@@ -424,6 +424,138 @@ namespace TSK_COMM_IOSCH
         public bool ScCompleteCheck4(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
         { return SC_COMP_CHK(strWH_TYP, "[ScCompleteCheck4]", ref pRTN_MSG, "!3"); }
 
+        // 구 ECS 차례 랭크 : P-BOX 크레인은 입고 1 / 출고 2 두 자리만 쓴다 (HSPOS_STO_BOX / HSPOS_RET_BOX 와 같은 값)
+        private const int TURN_RANK_STO_BOX = 1;
+        private const int TURN_RANK_RET_BOX = 2;
+
+        /// <summary>BOX 로 나갈 출고 대기(20) 작업 목록. 인자 : WH_TYP  (ScRetrieveRoutine 과 차례 확인 RetHasWork 가 같이 쓴다)</summary>
+        private string SqlBoxRetJobs()
+        {
+            string strSql = "";
+            //   PAIR_LUGG_NO : 상위가 지시 전문에 실어 준 짝 작업번호. 트윈 짝을 찾는 데 쓴다.
+            strSql += CRLF + " SELECT LUGG_NO, JOB_TYP, START_POS, START_LOCATION, DEST_POS ";
+            strSql += CRLF + "      , COALESCE(NULLIF(BTRIM(PAIR_LUGG_NO), ''), '0') AS PAIR_LUGG_NO ";
+            strSql += CRLF + "   FROM JOB_MST                                            ";
+            strSql += CRLF + "  WHERE WH_TYP           = :WH_TYP                         ";
+            strSql += CRLF + "    AND JOB_STATUS       = '" + ST_SC_WAIT + "'            ";   // 20 = SC 구동요구
+            strSql += CRLF + "    AND DEST_POS IN (" + SqlInList(STN_3F_BOX) + ")       ";
+            /*
+             * @.짝을 잠깐 기다린다.
+             *   상위는 출고 짝을 한 건씩 잇달아 내린다(첫 건은 짝 번호 0, 둘째 건이 첫 건을 가리킨다).
+             *   첫 건을 받자마자 단독으로 내보내면 둘째 건이 1초 뒤에 와도 짝이 못 된다.
+             *   그래서 짝 번호가 없고 들어온 지 5초가 안 됐으며 나를 짝으로 가리키는 작업도 없으면
+             *   이번 주기는 후보에서 뺀다. (1055 단독 -> 1056 단독 -> 1056 완료가 1055 를 찾다 멈춘 일)
+             */
+            strSql += CRLF + "    AND (   COALESCE(NULLIF(BTRIM(PAIR_LUGG_NO), ''), '0') <> '0'                       ";
+            strSql += CRLF + "         OR INS_DT <= " + DbLang.SYSDATE + " - INTERVAL '5 second'                          ";
+            strSql += CRLF + "         OR EXISTS (SELECT 1 FROM JOB_MST J2 WHERE J2.WH_TYP = JOB_MST.WH_TYP               ";
+            strSql += CRLF + "                       AND COALESCE(NULLIF(BTRIM(J2.PAIR_LUGG_NO), ''), '0') = JOB_MST.LUGG_NO ";
+            strSql += CRLF + "                       AND J2.JOB_STATUS = '" + ST_SC_WAIT + "'))                           ";
+            // @.우선순위가 먼저다(큰 값 먼저). 우선순위가 같은 것끼리는 접수 순(INS_DT)으로 고른다. 전에는 작업번호 순이었다. (2026-11-30, 공통 SqlRetJobs 와 같다)
+            strSql += CRLF + "  ORDER BY " + SQL_JOB_PRIORITY("") + " DESC, INS_DT, LUGG_NO ";
+            return strSql;
+        }
+
+        /// <summary>그 호기와 BOX 출고 H/S 가 출고 지시를 받을 수 있는 상태인가. 인자 : HS_NO, WH_TYP, SC_NO</summary>
+        private string SqlBoxRetScHsReady()
+        {
+            string strSql = "";
+            //   SC_TYP     : SINGLE / TWIN. 트윈이면 포크가 둘이다.
+            //   PAIR_HS_NO : 포크#2 가 내려놓는 짝 H/S 트랙. 11호기는 410 의 짝이 411 이다.
+            //                (기존 ECS : CLib::GetScHSTrackPerRank 가 RANK_2 에
+            //                 Single 4010, Twin 4011 을 준다)
+            strSql += CRLF + " SELECT SHD.HS_MC_NO, SD.SC_TYP                              ";
+            strSql += CRLF + "      , COALESCE(NULLIF(BTRIM(SHD.PAIR_HS_NO), ''), '') AS PAIR_HS_NO ";
+            strSql += CRLF + "   FROM SC_DATA SD                                        ";
+            strSql += CRLF + "  INNER JOIN SC_HS_DEF SHD                                ";
+            strSql += CRLF + "     ON SHD.WH_TYP          = SD.WH_TYP                   ";
+            strSql += CRLF + "    AND SHD.SC_NO           = SD.SC_NO                    ";
+            strSql += CRLF + "    AND SHD.HS_NO           = :HS_NO                      ";   // BOX 출고 H/S
+            strSql += CRLF + "    AND SHD.HS_USE_YN       = 'Y'                         ";
+            strSql += CRLF + "  INNER JOIN CV_DATA CD                                   ";
+            strSql += CRLF + "     ON CD.WH_TYP           = SD.WH_TYP                   ";
+            strSql += CRLF + "    AND CD.MC_NO            = SHD.HS_MC_NO                ";
+            strSql += CRLF + "  WHERE SD.WH_TYP           = :WH_TYP                     ";
+            strSql += CRLF + "    AND SD.SC_NO            = :SC_NO                      ";
+            strSql += SQL_SC_READY;                 // 크레인이 지시를 받을 수 있는 상태인가
+            strSql += SQL_SC_RET_NOT_SUSPEND;       // 출고 정지가 아닌가
+            strSql += CRLF + "    AND CD.SENSOR0_DATA_RD  = '0'                         ";   // 출고 H/S 가 비어 있다
+            strSql += CRLF + "    AND COALESCE(NULLIF(BTRIM(CD.LUGG_NO_RD, " + SQL_WS + "), ''), '0')       IN ('0','0000')            ";
+            strSql += CRLF + "    AND CD.AUTO_MODE_RD     = '1'                         ";
+            strSql += CRLF + "    AND COALESCE(NULLIF(BTRIM(CD.ERROR_CODE, " + SQL_WS + "), ''), '0') IN ('0','00','000','0000')               ";
+            strSql += SQL_HS_NOT_PAUSED;            // 출고 H/S 가 멈춰 있지 않은가
+            return strSql;
+        }
+
+        /*
+         * 차례 확인용 : 이 호기에 지금 지시할 수 있는 BOX 출고가 있는가. (2026-11-30)
+         *
+         *   공통 RetHasWork 는 팔레트 작업대(103~105 / 200~215)로 나갈 작업만 찾는다. P-BOX 출고는 도착지가 211~251 이라
+         *   늘 "없음" 이 나와, 입고 쪽이 출고에 양보하는 일이 없었다. 여기서는 ScRetrieveRoutine 이 쓰는 조회 그대로 본다.
+         *   P-BOX 크레인의 출고 랭크는 2 하나다. 다른 랭크는 일감이 없다.
+         */
+        protected override bool RetHasWork(string strWH_TYP, string strScNo, int nRank)
+        {
+            if (nRank != TURN_RANK_RET_BOX) return false;
+
+            _pBdb.mComMain.CommandType = CommandType.Text;
+            _pBdb.mComMain.Parameters.Clear();
+            _pBdb.mComMain.Parameters.Add("HS_NO",  DbLang.VARCHAR).Value = HS_NO_RET_BOX;
+            _pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR).Value = strWH_TYP;
+            _pBdb.mComMain.Parameters.Add("SC_NO",  DbLang.VARCHAR).Value = strScNo;
+            if (_pBdb.ExcuteQry(SqlBoxRetScHsReady()) <= 0)
+                return false;
+
+            _pBdb.mComMain.CommandType = CommandType.Text;
+            _pBdb.mComMain.Parameters.Clear();
+            _pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR).Value = strWH_TYP;
+            if (_pBdb.ExcuteQry(SqlBoxRetJobs()) <= 0)
+                return false;
+            DataTable dtJob = _pBdb.mDtMain.Copy();
+
+            for (int i = 0; i < dtJob.Rows.Count; i++)
+            {
+                if (IsRetJobType(dtJob.Rows[i]["JOB_TYP"].ToString()) == false)
+                    continue;
+                string strSc = dtJob.Rows[i]["START_POS"].ToString();
+                if (IsScNo(strSc) == false)
+                {
+                    if (GetScNoByLocation(dtJob.Rows[i]["START_LOCATION"].ToString(), ref strSc, strWH_TYP) == false)
+                        continue;
+                }
+                if (strSc.Trim() == strScNo.Trim())
+                    return true;
+            }
+            return false;
+        }
+
+        /*
+         * 차례 확인용 : 이 호기에 지금 지시할 수 있는 BOX 입고가 있는가. (2026-11-30)
+         *
+         *   공통 StoHasWork 는 팔레트 입고 H/S(CV PLC 02 / 05, 03 / 06)만 본다. P-BOX 입고 H/S 는 PLC 04 에 있다.
+         *   포크#1 쪽 H/S(420)에 화물이 있어야 지시가 나간다. 포크#2 쪽(419)에만 있으면 ScStoreRoutine 이 지시하지 않으므로
+         *   그때는 "없음" 으로 답한다. (있다고 하면 출고가 나가지 않을 입고에 양보하게 된다)
+         */
+        protected override bool StoHasWork(string strWH_TYP, string strScNo, int nRank)
+        {
+            if (nRank != TURN_RANK_STO_BOX) return false;
+
+            string strSql = SqlStoCandidates(CRLF + "    AND CD.PLC_NO           = :CV_PLC                     ",
+                                             CRLF + "    AND SD.SC_NO            = :SC_NO                      ");
+            _pBdb.mComMain.CommandType = CommandType.Text;
+            _pBdb.mComMain.Parameters.Clear();
+            _pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR).Value = strWH_TYP;
+            _pBdb.mComMain.Parameters.Add("CV_PLC", DbLang.VARCHAR).Value = CV_PLC_3F_BOX;
+            _pBdb.mComMain.Parameters.Add("SC_NO",  DbLang.VARCHAR).Value = strScNo;
+            int nCnt = _pBdb.ExcuteQry(strSql);
+            for (int i = 0; i < nCnt; i++)
+            {
+                if (_pBdb.mDtMain.Rows[i]["MC_NO"].ToString().Trim() == STO_HS_BOX_FK1)
+                    return true;
+            }
+            return false;
+        }
+
         // ─────────────────────────────────────────────────────────────────
         // BOX 출고 지시 (20 -> 21) - 레거시 CSc::RetrieveRoutine(RANK_2) + Retrieve
         //   상위가 넣은 출고 작업 중 BOX 로 나갈 것만 골라 크레인에 넘긴다.
@@ -445,27 +577,7 @@ namespace TSK_COMM_IOSCH
 
                 // ── 1) BOX 로 나갈 출고 작업만 고른다 (호기는 아직 모른다)
                 //      레거시 CLib::GetRank 가 RANK_2 를 주는 BOX 작업대
-                strSql = "";
-                //   PAIR_LUGG_NO : 상위가 지시 전문에 실어 준 짝 작업번호. 트윈 짝을 찾는 데 쓴다.
-                strSql += CRLF + " SELECT LUGG_NO, JOB_TYP, START_POS, START_LOCATION, DEST_POS ";
-                strSql += CRLF + "      , COALESCE(NULLIF(BTRIM(PAIR_LUGG_NO), ''), '0') AS PAIR_LUGG_NO ";
-                strSql += CRLF + "   FROM JOB_MST                                            ";
-                strSql += CRLF + "  WHERE WH_TYP           = :WH_TYP                         ";
-                strSql += CRLF + "    AND JOB_STATUS       = '" + ST_SC_WAIT + "'            ";   // 20 = SC 구동요구
-                strSql += CRLF + "    AND DEST_POS IN (" + SqlInList(STN_3F_BOX) + ")       ";
-                /*
-                 * @.짝을 잠깐 기다린다.
-                 *   상위는 출고 짝을 한 건씩 잇달아 내린다(첫 건은 짝 번호 0, 둘째 건이 첫 건을 가리킨다).
-                 *   첫 건을 받자마자 단독으로 내보내면 둘째 건이 1초 뒤에 와도 짝이 못 된다.
-                 *   그래서 짝 번호가 없고 들어온 지 5초가 안 됐으며 나를 짝으로 가리키는 작업도 없으면
-                 *   이번 주기는 후보에서 뺀다. (1055 단독 -> 1056 단독 -> 1056 완료가 1055 를 찾다 멈춘 일)
-                 */
-                strSql += CRLF + "    AND (   COALESCE(NULLIF(BTRIM(PAIR_LUGG_NO), ''), '0') <> '0'                       ";
-                strSql += CRLF + "         OR INS_DT <= " + DbLang.SYSDATE + " - INTERVAL '5 second'                          ";
-                strSql += CRLF + "         OR EXISTS (SELECT 1 FROM JOB_MST J2 WHERE J2.WH_TYP = JOB_MST.WH_TYP               ";
-                strSql += CRLF + "                       AND COALESCE(NULLIF(BTRIM(J2.PAIR_LUGG_NO), ''), '0') = JOB_MST.LUGG_NO ";
-                strSql += CRLF + "                       AND J2.JOB_STATUS = '" + ST_SC_WAIT + "'))                           ";
-                strSql += CRLF + "  ORDER BY " + SQL_JOB_PRIORITY("") + " DESC, LUGG_NO      ";
+                strSql = SqlBoxRetJobs();
 
                 _pBdb.mComMain.CommandType = CommandType.Text;
                 _pBdb.mComMain.Parameters.Clear();
@@ -490,6 +602,7 @@ namespace TSK_COMM_IOSCH
                 string strSC_TYP = "", strPAIR_HS = "";
                 int    nJobRow = -1;
                 bool bFound = false;
+                HashSet<string> setSkip = new HashSet<string>();   // 이번 주기에 건너뛸 호기
 
                 for (int i = 0; i < dtJob.Rows.Count; i++)
                 {
@@ -510,32 +623,11 @@ namespace TSK_COMM_IOSCH
                             continue;
                     }
 
+                    if (setSkip.Contains(strSC_NO))
+                        continue;   // 이번 주기에 이미 확인했다 (받을 수 없거나 입고 차례)
+
                     // ── 4) 그 호기와 BOX 출고 H/S 가 지시를 받을 수 있는 상태인지 본다
-                    strSql = "";
-                    //   SC_TYP     : SINGLE / TWIN. 트윈이면 포크가 둘이다.
-                    //   PAIR_HS_NO : 포크#2 가 내려놓는 짝 H/S 트랙. 11호기는 410 의 짝이 411 이다.
-                    //                (기존 ECS : CLib::GetScHSTrackPerRank 가 RANK_2 에
-                    //                 Single 4010, Twin 4011 을 준다)
-                    strSql += CRLF + " SELECT SHD.HS_MC_NO, SD.SC_TYP                              ";
-                    strSql += CRLF + "      , COALESCE(NULLIF(BTRIM(SHD.PAIR_HS_NO), ''), '') AS PAIR_HS_NO ";
-                    strSql += CRLF + "   FROM SC_DATA SD                                        ";
-                    strSql += CRLF + "  INNER JOIN SC_HS_DEF SHD                                ";
-                    strSql += CRLF + "     ON SHD.WH_TYP          = SD.WH_TYP                   ";
-                    strSql += CRLF + "    AND SHD.SC_NO           = SD.SC_NO                    ";
-                    strSql += CRLF + "    AND SHD.HS_NO           = :HS_NO                      ";   // BOX 출고 H/S
-                    strSql += CRLF + "    AND SHD.HS_USE_YN       = 'Y'                         ";
-                    strSql += CRLF + "  INNER JOIN CV_DATA CD                                   ";
-                    strSql += CRLF + "     ON CD.WH_TYP           = SD.WH_TYP                   ";
-                    strSql += CRLF + "    AND CD.MC_NO            = SHD.HS_MC_NO                ";
-                    strSql += CRLF + "  WHERE SD.WH_TYP           = :WH_TYP                     ";
-                    strSql += CRLF + "    AND SD.SC_NO            = :SC_NO                      ";
-                    strSql += SQL_SC_READY;                 // 크레인이 지시를 받을 수 있는 상태인가
-                    strSql += SQL_SC_RET_NOT_SUSPEND;       // 출고 정지가 아닌가
-                    strSql += CRLF + "    AND CD.SENSOR0_DATA_RD  = '0'                         ";   // 출고 H/S 가 비어 있다
-                    strSql += CRLF + "    AND COALESCE(NULLIF(BTRIM(CD.LUGG_NO_RD, " + SQL_WS + "), ''), '0')       IN ('0','0000')            ";
-                    strSql += CRLF + "    AND CD.AUTO_MODE_RD     = '1'                         ";
-                    strSql += CRLF + "    AND COALESCE(NULLIF(BTRIM(CD.ERROR_CODE, " + SQL_WS + "), ''), '0') IN ('0','00','000','0000')               ";
-                    strSql += SQL_HS_NOT_PAUSED;            // 출고 H/S 가 멈춰 있지 않은가
+                    strSql = SqlBoxRetScHsReady();
 
                     _pBdb.mComMain.CommandType = CommandType.Text;
                     _pBdb.mComMain.Parameters.Clear();
@@ -550,11 +642,24 @@ namespace TSK_COMM_IOSCH
                         return false;
                     }
                     if (nSelCnt == 0)
+                    {
+                        setSkip.Add(strSC_NO);
                         continue;   // 아직 받을 수 없다
+                    }
 
                     strHS_MC_NO = _pBdb.mDtMain.Rows[0]["HS_MC_NO"].ToString();
                     strSC_TYP   = _pBdb.mDtMain.Rows[0]["SC_TYP"].ToString().Trim().ToUpper();
                     strPAIR_HS  = _pBdb.mDtMain.Rows[0]["PAIR_HS_NO"].ToString().Trim();
+
+                    // @.구 ECS(CSc::InvokeCheck)처럼 입고 / 출고 차례를 지킨다. 입고 차례이고 입고 H/S 에 지시할 화물이 있으면 이번 주기는 양보한다. (2026-11-30)
+                    //   전에는 이 루틴이 차례를 보지 않았다. 지시 스레드가 입고 점검 다음에 출고 점검을 돌기 때문에, 입고 화물이 이어서 올라오면
+                    //   크레인이 빌 때마다 입고가 먼저 잡아 출고가 계속 밀렸다.
+                    if (!TurnAllowedDb(strWH_TYP, strSC_NO, false, TURN_RANK_RET_BOX))
+                    {
+                        setSkip.Add(strSC_NO);
+                        continue;
+                    }
+
                     nJobRow     = i;
                     bFound = true;
                     break;
@@ -720,6 +825,7 @@ namespace TSK_COMM_IOSCH
                              + " [도착지:" + strDEST_POS + "]";
                 }
                 _pBdb.Commit();
+                TurnDone(strSC_NO, false, TURN_RANK_RET_BOX);   // 방금 출고를 냈다 - 다음은 입고 차례
                 InsertLog(SCH_WH_TYP, pRTN_MSG, "", "", strLUGG_NO, ST_SC_RUN, strHS_MC_NO, strSC_NO);
                 return true;
             }
