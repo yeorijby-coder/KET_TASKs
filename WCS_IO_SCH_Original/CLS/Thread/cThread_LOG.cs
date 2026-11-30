@@ -66,7 +66,7 @@ namespace TSK_COMM_IOSCH
         }
 
         #region 공통 스레드 본체
-        // 접수는 두 창고(파렛트 10 / P-BOX 20)를 다 본다. 랙투랙은 파렛트 창고만.
+        // 접수는 두 창고(파렛트 10 / P-BOX 20)를 다 본다. 랙투랙은 파렛트 창고만. (P-BOX 랙투랙은 BOX 스레드의 RackToRackCheck4 가 맡는다)
         private const string WH_PLT = "10";
         private const string WH_BOX = "20";
         public bool AcceptPlt(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)

@@ -4949,6 +4949,63 @@ namespace TSK_COMM_IOSCH
         // ─────────────────────────────────────────────────────────────────
         private static readonly object m_objR2RLock = new object();
 
+        /*
+         * 랙투랙은 맨 뒤 (2026-11-30)
+         *
+         *   기존 ECS(CSc::InvokeCheck)는 크레인이 비면 출고 -> 입고(직전이 출고였으면 입고 -> 출고)를 먼저 시도하고,
+         *   둘 다 낼 것이 없을 때만 랙투랙을 낸다. 여기서는 랙투랙 지시가 공통 스레드에서 따로 돌아, 크레인이 받을 수 있으면
+         *   입고 / 출고가 대기 중이어도 바로 나갔다. (현장 : "기존에는 랙투랙을 제일 늦게 받았는데 지금은 받는 대로 한다")
+         *
+         *   R2RBlocker : 이 호기에 지금 지시할 수 있는 입고 / 출고가 있으면 그 이름(RET2 / RET4 / STO1 / STO3)을 돌려준다. 없으면 "".
+         *     판단은 입고 / 출고 차례 확인이 쓰는 것과 같은 함수(RetHasWork / StoHasWork)다.
+         *     입고 / 출고가 있다고 나오는데도 TURN_DEFER_MAX_MS 넘게 나가지 않으면(그 층 스레드가 멈춰 있는 등) 더 기다리지 않는다.
+         *     크레인이 일하는 동안에는 이 확인까지 오지 않으므로, 양보가 TURN_PENDING_MS 넘게 끊겼다 다시 시작되면 처음부터 센다.
+         *   ENV_IOSCH.INI [SC] R2R_LAST=N 이면 확인하지 않는다. (전과 같다)
+         */
+        private static readonly System.Collections.Generic.Dictionary<string, int[]> s_r2rDefer
+            = new System.Collections.Generic.Dictionary<string, int[]>();   // 호기 -> { 양보 시작 시각, 마지막 양보 시각 }
+
+        protected string R2RBlocker(string strWH_TYP, string strScNo)
+        {
+            string strBlocker = "";
+            try
+            {
+                if      (RetHasWork(strWH_TYP, strScNo, 2)) strBlocker = "RET2";
+                else if (RetHasWork(strWH_TYP, strScNo, 4)) strBlocker = "RET4";
+                else if (StoHasWork(strWH_TYP, strScNo, 1)) strBlocker = "STO1";
+                else if (StoHasWork(strWH_TYP, strScNo, 3)) strBlocker = "STO3";
+            }
+            catch (Exception ex)
+            {
+                // 확인을 못 했으면 막지 않는다
+                TurnLog(strScNo + " R2R CHECK_ERR " + ex.Message);
+                return "";
+            }
+
+            lock (s_r2rDefer)
+            {
+                int now = Environment.TickCount; if (now == 0) now = 1;
+                int[] a;
+                if (!s_r2rDefer.TryGetValue(strScNo, out a)) { a = new int[2]; s_r2rDefer[strScNo] = a; }
+
+                if (strBlocker == "") { a[0] = 0; return ""; }
+
+                if (a[0] == 0 || unchecked(now - a[1]) > TURN_PENDING_MS)
+                {
+                    a[0] = now;
+                    TurnLog(strScNo + " R2R WAIT " + strBlocker + " (입고 / 출고가 먼저)");
+                }
+                a[1] = now;
+                if (unchecked(now - a[0]) > TURN_DEFER_MAX_MS)
+                {
+                    TurnLog(strScNo + " R2R GO_TIMEOUT (" + strBlocker + " 가 " + TURN_DEFER_MAX_MS + "ms 넘게 안 나가 먼저 지시)");
+                    a[0] = 0;
+                    return "";
+                }
+                return strBlocker;
+            }
+        }
+
         public bool RackToRackCheck(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
         { return RACK_TO_RACK_ROUTINE(strWH_TYP, "[RackToRackCheck]", ref pRTN_MSG); }
 
@@ -4976,6 +5033,7 @@ namespace TSK_COMM_IOSCH
                 if (nSelCnt == 0) { pRTN_MSG = ""; return true; }
 
                 DataTable dtJob = _pBdb.mDtMain.Copy();
+                System.Collections.Generic.HashSet<string> setYield = new System.Collections.Generic.HashSet<string>();   // 이번 주기에 입고 / 출고에 양보한 호기
                 for (int i = 0; i < dtJob.Rows.Count; i++)
                 {
                     string strLUGG_NO  = dtJob.Rows[i]["LUGG_NO"].ToString().Trim();
@@ -4986,7 +5044,8 @@ namespace TSK_COMM_IOSCH
 
                     if (IsScNo(strSC_NO) == false)
                     {
-                        if (GetScNoByLocation(strSTART_LOC, ref strSC_NO) == false) continue;
+                        // @.P-BOX 는 뱅크만 보면 901 이 나온다. 창고를 함께 넘긴다. (2026-11-30)
+                        if (GetScNoByLocation(strSTART_LOC, ref strSC_NO, strWH_TYP) == false) continue;
                     }
 
                     // 그 크레인이 지시를 받을 수 있는가 (H/S 는 보지 않는다)
@@ -5003,6 +5062,13 @@ namespace TSK_COMM_IOSCH
                     nSelCnt = _pBdb.ExcuteQry(strSql);
                     if (nSelCnt < 0) { pRTN_MSG += _pBdb.ErrMsg; return false; }
                     if (nSelCnt == 0) continue;     // 아직 받을 수 없다 - 다음 작업/다음 주기
+
+                    // @.기존 ECS 처럼 랙투랙은 맨 뒤다. 이 호기에 지금 지시할 수 있는 입고 / 출고가 있으면 이번 주기는 내지 않는다. (2026-11-30)
+                    if (cDefApp.GM_R2R_LAST)
+                    {
+                        if (setYield.Contains(strSC_NO)) continue;
+                        if (R2RBlocker(strWH_TYP, strSC_NO) != "") { setYield.Add(strSC_NO); continue; }
+                    }
 
                     _pBdb.BeginTrans();
                     if (UpdateScData(strSC_NO, JT_R2R, strLUGG_NO, strSTART_LOC, strDEST_LOC, "0", "0", ref pRTN_MSG) == false)

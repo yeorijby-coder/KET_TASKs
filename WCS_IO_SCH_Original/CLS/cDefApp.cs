@@ -111,6 +111,13 @@ namespace TSK_COMM_IOSCH
          */
         public static bool GM_SC_ALTERNATE = true;
         public static bool GM_SC_ALT_LOG = false;   // INI [SC] DISPATCH_LOG (IoTurn.log)
+        /*
+         * 랙투랙은 맨 뒤 (ENV_IOSCH.INI [SC] R2R_LAST, 기본 Y) (2026-11-30)
+         *   기존 ECS(CSc::InvokeCheck)는 크레인이 비면 출고 / 입고를 먼저 시도하고, 둘 다 낼 것이 없을 때만 랙투랙을 낸다.
+         *   Y : 그 호기에 지금 지시할 수 있는 입고 / 출고가 있으면 랙투랙을 내지 않는다.
+         *   N : 전처럼 크레인이 받을 수 있으면 바로 낸다.
+         */
+        public static bool GM_R2R_LAST = true;
 
         // @@.응용프로그램 타임아웃 설정
         public static int GM_COMM_SND_TIME_OUT = 500;

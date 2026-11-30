@@ -92,7 +92,7 @@ namespace TSK_COMM_IOSCH
         /*
          * @.WMS 지시 -> 설비 구동까지의 지연을 줄이려고 "지시를 내는 함수"만 따로 0.05초 주기로 돈다. (2026-11-08)
          *   전에는 메인 바퀴(함수 20여 개 + 함수마다 10ms + 바퀴 200ms)를 한 번 돌아야 접수(99)->지시(20->21)가 이어졌다.
-         *   여기서 도는 것 : JobAccept, StartInvokeCheck4, StoHsCheck4, RetCmdCheck4
+         *   여기서 도는 것 : JobAccept, StartInvokeCheck4, StoHsCheck4, RetCmdCheck4, RackToRackCheck4
          *   나머지(도착 검사, 완료, 출고 H/S, 청소 등)는 메인 바퀴에 그대로 둔다. 같은 함수가 두 곳에서 돌지 않게 메인에서는 뺐다.
          *   자기 DB 연결을 쓴다.
          */
@@ -100,7 +100,7 @@ namespace TSK_COMM_IOSCH
 
         protected override SchFunc[] CmdFuncs()
         {
-            return new SchFunc[] { JobAccept, StartInvokeCheck4, StoHsCheck4, RetCmdCheck4 };
+            return new SchFunc[] { JobAccept, StartInvokeCheck4, StoHsCheck4, RetCmdCheck4, RackToRackCheck4 };
         }
         #endregion
 
@@ -423,6 +423,17 @@ namespace TSK_COMM_IOSCH
         { return ScRetrieveRoutine(strWH_TYP, HS_NO_RET_BOX, "[RetCmdCheck4]", ref pRTN_MSG); }
         public bool ScCompleteCheck4(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
         { return SC_COMP_CHK(strWH_TYP, "[ScCompleteCheck4]", ref pRTN_MSG, "!3"); }
+        /*
+         * P-BOX 창고 랙투랙 지시 (20 -> 21) (2026-11-30)
+         *
+         *   전에는 랙투랙 지시가 파렛트 창고(공통 스레드)에서만 돌아 P-BOX 랙투랙은 접수(20)된 채 나가지 않았다.
+         *   기존 ECS 는 11호기도 다른 호기와 같이 CSc::InvokeCheck 가 출고 / 입고 다음에 랙투랙을 낸다.
+         *   이 스레드(BOX)가 불러야 "입고 / 출고가 먼저" 확인이 P-BOX 용 RetHasWork / StoHasWork 를 탄다.
+         *   공통 스레드의 랙투랙은 파렛트 창고만 보므로 겹치지 않는다. (bCommon = true : 공통 스레드가 살아 있어도 여기서 한다)
+         *   포크#1 하나로만 간다.
+         */
+        public bool RackToRackCheck4(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
+        { return RACK_TO_RACK_ROUTINE(strWH_TYP, "[RackToRackCheck4]", ref pRTN_MSG, true); }
 
         // 구 ECS 차례 랭크 : P-BOX 크레인은 입고 1 / 출고 2 두 자리만 쓴다 (HSPOS_STO_BOX / HSPOS_RET_BOX 와 같은 값)
         private const int TURN_RANK_STO_BOX = 1;

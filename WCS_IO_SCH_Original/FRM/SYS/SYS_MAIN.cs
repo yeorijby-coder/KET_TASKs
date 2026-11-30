@@ -399,6 +399,8 @@ namespace TSK_COMM_IOSCH
             // @.크레인 입고/출고 교대 (구 ECS 방식) : INI [SC] DISPATCH_ALT(기본 Y), DISPATCH_LOG(기본 N)
             cDefApp.GM_SC_ALTERNATE     = cDefApi.GsGetIniYN("SC", "DISPATCH_ALT", true);
             cDefApp.GM_SC_ALT_LOG = cDefApi.GsGetIniYN("SC", "DISPATCH_LOG", false);
+            // @.랙투랙은 맨 뒤 (구 ECS 방식) : INI [SC] R2R_LAST(기본 Y)
+            cDefApp.GM_R2R_LAST   = cDefApi.GsGetIniYN("SC", "R2R_LAST", true);
             chkRetSkipHs.Checked    = cDefApp.GM_RET_SKIP_HS;
             chkScAutoReset.Checked  = cDefApp.GM_SC_AUTO_RESET;
             chkScAutoActive.Checked = cDefApp.GM_SC_AUTO_ACTIVE;
