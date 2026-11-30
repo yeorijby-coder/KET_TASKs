@@ -549,13 +549,17 @@ namespace TSK_HostCom
         /// <summary>
         /// 랙 위치 문자열("BB-BBB-LL" 또는 "BBBBBLL")에서 크레인 호기를 구한다. (호기 = (뱅크+1)/2, 실패하면 0)
         /// </summary>
-        private static int CraneOfLoc(string strLoc)
+        //   @.P-BOX 창고(20)는 호기가 하나다. 뱅크 01 / 02 가 모두 11호기다. (2026-11-30)
+        //     전에는 창고를 보지 않아 P-BOX 랙 위치가 1호기로 나왔다. 그래서 P-BOX 랙투랙 지시(출발 / 도착 11호기)가
+        //     "랙 위치가 출발 호기의 랙이 아닙니다" 로 거절됐고, 호기를 0 으로 준 지시는 901 로 채워졌다.
+        private static int CraneOfLoc(string strLoc, string strWhTyp)
         {
             if (strLoc == null) return 0;
             string strRaw = strLoc.Replace("-", "").Trim();
             if (strRaw.Length != 7) return 0;
             int nBank;
             if (!int.TryParse(strRaw.Substring(0, 2), out nBank) || nBank <= 0) return 0;
+            if (strWhTyp != null && strWhTyp.Trim() == modDefApp.WH_TYP_BOX) return 11;
             return (nBank + 1) / 2;
         }
 
@@ -837,10 +841,10 @@ namespace TSK_HostCom
             //   문서(IV.1)는 이 두 작업에서 Source/Dest Stn 에 크레인 호기를 주도록 한다. 주어 왔으면 그대로 쓴다.
             if (strJob_Define == "4" || strJob_Define == "5" || strJob_Define == "14" || strJob_Define == "15")
             {
-                if (Convert.ToInt32(strStartPos) == 0 && CraneOfLoc(strStartLoc) > 0)
-                    strStartPos = string.Format("9{0:00}", CraneOfLoc(strStartLoc));
-                if (Convert.ToInt32(strDestPos) == 0 && CraneOfLoc(strDestLoc) > 0)
-                    strDestPos = string.Format("9{0:00}", CraneOfLoc(strDestLoc));
+                if (Convert.ToInt32(strStartPos) == 0 && CraneOfLoc(strStartLoc, strJobWhTyp) > 0)
+                    strStartPos = string.Format("9{0:00}", CraneOfLoc(strStartLoc, strJobWhTyp));
+                if (Convert.ToInt32(strDestPos) == 0 && CraneOfLoc(strDestLoc, strJobWhTyp) > 0)
+                    strDestPos = string.Format("9{0:00}", CraneOfLoc(strDestLoc, strJobWhTyp));
             }
             #endregion
 
@@ -1076,9 +1080,9 @@ namespace TSK_HostCom
                             return;
                         }
                         // 출발/도착 랙 위치가 그 호기의 랙(뱅크 2n-1, 2n)이어야 한다.
-                        if (CraneOfLoc(strStartLoc) <= 0 || CraneOfLoc(strDestLoc) <= 0 ||
-                            CraneOfLoc(strStartLoc) != CraneOfLoc(strDestLoc) ||
-                            ("9" + CraneOfLoc(strStartLoc).ToString("00")) != strStartPos)
+                        if (CraneOfLoc(strStartLoc, strJobWhTyp) <= 0 || CraneOfLoc(strDestLoc, strJobWhTyp) <= 0 ||
+                            CraneOfLoc(strStartLoc, strJobWhTyp) != CraneOfLoc(strDestLoc, strJobWhTyp) ||
+                            ("9" + CraneOfLoc(strStartLoc, strJobWhTyp).ToString("00")) != strStartPos)
                         {
                             m_strLog = string.Format("랙 위치가 출발 호기의 랙이 아닙니다.[작업번호:{0}][출발SC:{1}][출발Location:{2}][도착Location:{3}]", nLuggNum, strStartPos, strStartLoc, strDestLoc);
                             modCmWork.ShowMsgServer(strTitle + m_strLog, modDefApp.MSG_ERR);
@@ -1107,9 +1111,9 @@ namespace TSK_HostCom
                         }
                         // 출발 랙은 출발 호기, 도착 랙은 도착 호기의 것이어야 한다. (전에는 두 랙의 호기가 "다르면" 거절해
                         //   정상 요청이 막힐 수 있었고, 위치 문자열에 '-' 가 있어 호기가 늘 0 으로 읽혀 검사가 걸리지도 않았다)
-                        if (CraneOfLoc(strStartLoc) <= 0 || CraneOfLoc(strDestLoc) <= 0 ||
-                            ("9" + CraneOfLoc(strStartLoc).ToString("00")) != strStartPos ||
-                            ("9" + CraneOfLoc(strDestLoc).ToString("00")) != strDestPos)
+                        if (CraneOfLoc(strStartLoc, strJobWhTyp) <= 0 || CraneOfLoc(strDestLoc, strJobWhTyp) <= 0 ||
+                            ("9" + CraneOfLoc(strStartLoc, strJobWhTyp).ToString("00")) != strStartPos ||
+                            ("9" + CraneOfLoc(strDestLoc, strJobWhTyp).ToString("00")) != strDestPos)
                         {
                             m_strLog = string.Format("랙 위치가 해당 호기의 랙이 아닙니다.[작업번호:{0}][출발SC:{1}][출발Location:{2}][도착SC:{3}][도착Location:{4}]", nLuggNum, strStartPos, strStartLoc, strDestPos, strDestLoc);
                             modCmWork.ShowMsgServer(strTitle + m_strLog, modDefApp.MSG_ERR);
