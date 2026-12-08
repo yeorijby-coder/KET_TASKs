@@ -140,12 +140,16 @@ namespace WCS_TASK_SC
          *
          *   WCS_DB.INI [SC_OD] (호기별로 다르게 하려면 [COMM<n>] 에 같은 키)
          *     OD_CONFIRM         = 1      수령 확인을 한다. 0 이면 전과 같다 (쓰기 성공 = 지시 성공)
-         *     OD_CONFIRM_MS      = 2000   기다리는 시간
+         *     OD_CONFIRM_MS      = 2000   받기를 기다리는 시간
+         *     OD_RECHECK_MS      = 3000   그래도 받지 않았을 때, 실패로 정하기 전에 더 기다렸다 다시 확인하는 시간
+         *                                 (곧바로 다시 지시하면 위험하다. 기존 ECS 의 "실패가 가짜 실패인지 확인한다" 3초)
+         *                                 쓰기 자체가 실패했을 때도 이 시간 뒤 크레인 작업번호를 읽어, 지시한 번호면 받은 것으로 처리한다.
          *     OD_FAIL_ESTOP      = 1      잇달아 실패하면 비상정지를 낸다 (기존 ECS [AUTO_SC_EMERENCY] EStop)
          *     OD_FAIL_ESTOP_CNT  = 5      몇 번째에 내는가
          */
         private bool m_bOdConfirm = true;
         private int m_nOdConfirmMs = 2000;
+        private int m_nOdRecheckMs = 3000;
         private bool m_bOdFailEstop = true;
         private int m_nOdFailEstopCnt = 5;
         private int m_nOdSentResult = 0;        // m_strOdSentKey 의 지시를 크레인이 받았는가. 0 = 아직 모름 / 1 = 받았다 / 2 = 받지 않았다
@@ -256,6 +260,8 @@ namespace WCS_TASK_SC
             m_bOdConfirm = (cDefApi.GsGetScOdInt(m_nThNo, "OD_CONFIRM", 1) != 0);
             m_nOdConfirmMs = cDefApi.GsGetScOdInt(m_nThNo, "OD_CONFIRM_MS", 2000);
             if (m_nOdConfirmMs < 200) m_nOdConfirmMs = 200;
+            m_nOdRecheckMs = cDefApi.GsGetScOdInt(m_nThNo, "OD_RECHECK_MS", 3000);
+            if (m_nOdRecheckMs < 0) m_nOdRecheckMs = 0;
             m_bOdFailEstop = (cDefApi.GsGetScOdInt(m_nThNo, "OD_FAIL_ESTOP", 1) != 0);
             m_nOdFailEstopCnt = cDefApi.GsGetScOdInt(m_nThNo, "OD_FAIL_ESTOP_CNT", 5);
             if (m_nOdFailEstopCnt < 1) m_nOdFailEstopCnt = 1;
@@ -1462,7 +1468,25 @@ namespace WCS_TASK_SC
                             return false;
                         }
 
-                        return false;
+                        /*
+                         * @.실패가 가짜 실패인지 확인한다. (2026-12-08, 기존 ECS RetrieveRoutine / StoreRoutine 의 else 쪽)
+                         *   곧바로 다시 쓰면 위험하다. 3초 뒤 크레인 상태를 읽어 크레인 작업번호가 지시한 번호면
+                         *   "전송 실패 하였으나 설비가 구동하므로" 받은 것으로 처리한다. 아래 성공 처리로 이어 간다.
+                         *   읽지 못했거나 번호가 다르면 전처럼 통신을 끊고 다시 붙는다.
+                         */
+                        bool bFake = false;
+                        if (m_bOdConfirm && (n_LUGG_NO_FK1_OD != 0 || n_LUGG_NO_FK2_OD != 0))
+                        {
+                            Thread.Sleep(m_nOdRecheckMs);
+                            if (ScReadStatus() && OdTaken(n_USE_FK_OD, n_LUGG_NO_FK1_OD, n_LUGG_NO_FK2_OD))
+                                bFake = true;
+                        }
+                        if (!bFake)
+                            return false;
+
+                        m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 전송은 실패했으나 크레인이 지시를 받았다. " + OdRdText();
+                        MakeMsg_Imp(m_strLogMsg, m_nThNo);
+                        InsertWcsLogPgr(m_strScNo, m_strLogMsg);
                     }
                     if (this.m_msQPlc.IsHex)
                     {
@@ -1487,14 +1511,30 @@ namespace WCS_TASK_SC
                      */
                     if (m_bOdConfirm && (n_LUGG_NO_FK1_OD != 0 || n_LUGG_NO_FK2_OD != 0))
                     {
+                        /*
+                         * 1) OD_CONFIRM_MS(2초) 동안 받기를 기다린다. (기존 ECS : 쓰기 성공 뒤 2초, 작업번호 확인)
+                         * 2) 그래도 받지 않았으면 실패로 보되, 곧바로 다시 지시하지 않는다. OD_RECHECK_MS(3초) 뒤 크레인 상태를 다시 읽어
+                         *    크레인 작업번호가 지시한 번호면 받은 것으로 처리한다. (기존 ECS : 실패가 가짜 실패인지 확인한다)
+                         *    그때도 아니면 받지 않은 것이다.
+                         * 기다리는 동안에도 크레인 상태를 0.2초마다 읽어 DB 에 적고, Client 의 명령(비상정지, 정지, 에러 해제 등)을 처리한다.
+                         */
                         int nCfT0 = Environment.TickCount;
                         bool bTaken = false;
+                        bool bRecheck = false;
                         while (true)
                         {
                             Thread.Sleep(200);
                             if (!ScReadStatus()) return false;
                             if (OdTaken(n_USE_FK_OD, n_LUGG_NO_FK1_OD, n_LUGG_NO_FK2_OD)) { bTaken = true; break; }
-                            if (unchecked(Environment.TickCount - nCfT0) >= m_nOdConfirmMs) break;
+                            int nCfMs = unchecked(Environment.TickCount - nCfT0);
+                            if (!bRecheck && nCfMs >= m_nOdConfirmMs)
+                            {
+                                bRecheck = true;
+                                MakeMsg_Imp(strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 크레인이 아직 지시를 받지 않았다. "
+                                          + (m_nOdRecheckMs / 1000.0).ToString("0.#") + "초 뒤 다시 확인한다. " + OdRdText(), m_nThNo);
+                            }
+                            if (nCfMs >= m_nOdConfirmMs + m_nOdRecheckMs) break;
+                            if (!SC_CMD_RQ_YN()) return false;
                             // 수동 절단이면 여기서 가리지 않는다. m_strOdSentKey 가 남아 있어 다시 붙은 뒤 위에서 그때 읽은 값으로 가린다.
                             if (m_bManualStop) return false;
                         }
