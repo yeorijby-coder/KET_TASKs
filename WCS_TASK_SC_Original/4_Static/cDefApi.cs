@@ -17,6 +17,13 @@ namespace WCS_TASK_SC
             return GetPrivateProfileInt("COMM" + nThNo, strKey, nDefault, cDefApp.GM_ENV_INI);
         }
 
+        // @@@.GsGetScOdInt : WCS_DB.INI [SC_OD] 의 정수 값. [COMM<n>] 에 같은 키가 있으면 그 호기만 그 값을 쓴다. (2026-12-08)
+        public static int GsGetScOdInt(int nThNo, string strKey, int nDefault)
+        {
+            int nAll = GetPrivateProfileInt("SC_OD", strKey, nDefault, cDefApp.GM_ENV_INI);
+            return GetPrivateProfileInt("COMM" + nThNo, strKey, nAll, cDefApp.GM_ENV_INI);
+        }
+
         // @@@.INI파일에서 문자형 데이터를 읽어옴.
         [DllImport("kernel32.dll")]
         static extern uint GetPrivateProfileString(string lpAppName, string lpKeyName, string lpDefault, StringBuilder lpReturnedString, int nSize, string lpFileName);

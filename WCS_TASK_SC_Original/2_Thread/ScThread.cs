@@ -121,6 +121,40 @@ namespace WCS_TASK_SC
         public string m_strScNo = "";
         // @.PLC 에는 썼는데 DB 의 "보냄" 표시(OD_RQ_YN = 'N')를 못 한 지시. 같은 지시를 PLC 에 다시 쓰지 않으려고 기억한다. (2026-11-23)
         private string m_strOdSentKey = "";
+
+        /*
+         * @.지시 수령 확인 (2026-12-08) - 기존 ECS CSc::StoreRoutine / RetrieveRoutine 의 "작업지시가 되지 않았으면" 확인을 옮긴 것
+         *
+         *   전에는 D171 ~ 쓰기가 소켓으로 나가기만 하면 "지시 성공" 으로 보고 내부 작업번호(ITN_LUGG_FK1/2)를 적었다.
+         *   크레인이 받은 값을 검사하다 거부하면(예: 0203 작업대 용도 이상) 크레인은 앞 작업번호를 그대로 들고 서 있는데
+         *   내부 작업번호만 새 번호가 되어, 작업은 SC 구동중(21)에 멈추고 그 호기에는 다음 지시도 나가지 않았다.
+         *   (2026-12-08 현장 904호기 : 크레인 작업번호 1190 / 내부 작업번호 4530 / 에러 0203)
+         *
+         *   크레인은 지시를 받아들이면 D171 ~ 을 D111 ~ 로 옮긴다. 그래서 쓴 뒤 D112(포크#1) / D122(포크#2) 작업번호가
+         *   지시한 번호가 되는지 본다. 기존 ECS 는 2초 뒤 한 번 읽었고, 여기서는 그 시간 동안 짧게 되풀이해 읽어
+         *   받아들인 것이 보이면 바로 끝낸다. (정상 지시가 2초씩 늦어지지 않게)
+         *     받았다      : 지금처럼 OD_RQ_YN = 'N', 내부 작업번호 기록, OD_RQ_FLAG = 'Y'
+         *     받지 않았다 : OD_RQ_YN = 'N', OD_RQ_FLAG = 'F'. 내부 작업번호는 건드리지 않는다.
+         *                   IO_SCH 가 'F' 를 보고 작업을 지시 전 상태로 되돌린다. 크레인이 정상이 되면 다시 지시된다.
+         *     받지 않은 것이 잇달아 OD_FAIL_ESTOP_CNT 번이면 비상정지(EMERGENCY)를 낸다. (기존 ECS 의 5번째 비상정지)
+         *
+         *   WCS_DB.INI [SC_OD] (호기별로 다르게 하려면 [COMM<n>] 에 같은 키)
+         *     OD_CONFIRM         = 1      수령 확인을 한다. 0 이면 전과 같다 (쓰기 성공 = 지시 성공)
+         *     OD_CONFIRM_MS      = 2000   기다리는 시간
+         *     OD_FAIL_ESTOP      = 1      잇달아 실패하면 비상정지를 낸다 (기존 ECS [AUTO_SC_EMERENCY] EStop)
+         *     OD_FAIL_ESTOP_CNT  = 5      몇 번째에 내는가
+         */
+        private bool m_bOdConfirm = true;
+        private int m_nOdConfirmMs = 2000;
+        private bool m_bOdFailEstop = true;
+        private int m_nOdFailEstopCnt = 5;
+        private int m_nOdSentResult = 0;        // m_strOdSentKey 의 지시를 크레인이 받았는가. 0 = 아직 모름 / 1 = 받았다 / 2 = 받지 않았다
+        private string m_strOdTriedKey = "";    // 쓰기가 실패한 지시. 다시 쓰기 전에 크레인이 이미 받았는지 본다 (기존 ECS 의 "가짜 실패" 확인)
+        private int m_nOdFailCount = 0;         // 잇달아 받지 않은 횟수. 한 번 받으면 0
+        // 방금 읽은 크레인 값. ScReadStatus 가 읽을 때마다 넣는다.
+        private int m_nRdLuggFk1 = 0;           // D112 포크#1 작업번호
+        private int m_nRdLuggFk2 = 0;           // D122 포크#2 작업번호
+        private int m_nRdErrCode = 0;           // D105 에러코드
         public string m_strMcNo = "";
         public string m_strScGrpNo = "";
         public string m_strIp = "";
@@ -217,6 +251,14 @@ namespace WCS_TASK_SC
             m_nRecvPollMs = cDefApi.GsGetCommInt(m_nThNo, "RECV_POLL_MS", 30);
             if (m_nLoopSleepMs < 0) m_nLoopSleepMs = 0;
             m_msQPlc.RecvPollMs = m_nRecvPollMs;
+
+            // @.지시 수령 확인 설정 (2026-12-08)
+            m_bOdConfirm = (cDefApi.GsGetScOdInt(m_nThNo, "OD_CONFIRM", 1) != 0);
+            m_nOdConfirmMs = cDefApi.GsGetScOdInt(m_nThNo, "OD_CONFIRM_MS", 2000);
+            if (m_nOdConfirmMs < 200) m_nOdConfirmMs = 200;
+            m_bOdFailEstop = (cDefApi.GsGetScOdInt(m_nThNo, "OD_FAIL_ESTOP", 1) != 0);
+            m_nOdFailEstopCnt = cDefApi.GsGetScOdInt(m_nThNo, "OD_FAIL_ESTOP_CNT", 5);
+            if (m_nOdFailEstopCnt < 1) m_nOdFailEstopCnt = 1;
         }
 
         #region Thread_Doing
@@ -522,6 +564,11 @@ namespace WCS_TASK_SC
 
                     throw new Exception("SC 상태 READ 실패(D" + nReadAddress + " ~ " + nReadLenth + " WORD, 3회 재시도) - 소켓 재접속 시도");
                 }
+
+                // @.지시 수령 확인에 쓰는 값. 아래는 값이 바뀔 때만 풀어 보므로 여기서 읽을 때마다 넣어 둔다. (D95 부터 읽으므로 D(n) = (n - 95) * 2)
+                m_nRdErrCode = (byRxBuff[21] << 8) + byRxBuff[20];     // D105
+                m_nRdLuggFk1 = (byRxBuff[35] << 8) + byRxBuff[34];     // D112
+                m_nRdLuggFk2 = (byRxBuff[55] << 8) + byRxBuff[54];     // D122
 
                 //설비 통신상태 업데이트(Y)
                 Communication("Y", m_strWh_typ, m_strEqmtTyp, m_strPlc_No);
@@ -1183,9 +1230,44 @@ namespace WCS_TASK_SC
                     if (m_strOdSentKey != "" && m_strOdSentKey == strOdKey)
                     {
                         MakeMsg_Imp(strTitle + " SC_NO : [" + m_strScNo + "] 작업번호 : [" + str_LUGG_NO_FK1_OD + "] 는 이미 PLC 에 쓴 지시다. 다시 쓰지 않고 DB 표시만 다시 한다.", m_nThNo);
+                        // @.수령 확인을 끝내지 못하고 여기로 왔으면(확인 도중 통신이 끊김) 방금 읽은 값으로 가린다. (2026-12-08)
+                        if (m_nOdSentResult == 0)
+                            m_nOdSentResult = OdTaken(n_USE_FK_OD, n_LUGG_NO_FK1_OD, n_LUGG_NO_FK2_OD) ? 1 : 2;
+                        if (m_nOdSentResult == 2)
+                        {
+                            if (UpdateSC_OD_REJECT())
+                                m_strOdSentKey = "";
+                            return true;
+                        }
                         if (UpdateSC_OD_RQ_YN(str_LUGG_NO_FK1_OD, str_LUGG_NO_FK2_OD))
                             m_strOdSentKey = "";
                         return true;
+                    }
+
+                    /*
+                     * @.쓰기가 실패했던 지시면 다시 쓰기 전에 크레인이 이미 받았는지 본다. (2026-12-08)
+                     *
+                     *   기존 ECS 는 쓰기가 실패해도 3초 뒤 D112 가 지시한 번호면 "전송 실패 하였으나 설비가 구동하므로" 성공으로 처리했다.
+                     *   여기서는 쓰기가 실패하면 통신을 끊고 다시 붙은 뒤 이 자리로 온다. 그 사이 크레인이 그 지시로 움직이고 있는데
+                     *   같은 지시를 또 쓰면 크레인이 "수신데이터 OVERWRITE"(0144) 로 선다.
+                     *   작업번호 없는 지시(홈복귀)는 가릴 수 없으므로 전처럼 다시 쓴다.
+                     */
+                    if (m_strOdTriedKey != "" && m_strOdTriedKey == strOdKey)
+                    {
+                        m_strOdTriedKey = "";
+                        if (m_bOdConfirm && (n_LUGG_NO_FK1_OD != 0 || n_LUGG_NO_FK2_OD != 0)
+                            && m_nRdErrCode == 0 && OdTaken(n_USE_FK_OD, n_LUGG_NO_FK1_OD, n_LUGG_NO_FK2_OD))
+                        {
+                            m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 쓰기는 실패했으나 크레인이 지시를 받았다. 다시 쓰지 않는다. " + OdRdText();
+                            MakeMsg_Imp(m_strLogMsg, m_nThNo);
+                            InsertWcsLogPgr(m_strScNo, m_strLogMsg);
+                            m_strOdSentKey = strOdKey;
+                            m_nOdSentResult = 1;
+                            m_nOdFailCount = 0;
+                            if (UpdateSC_OD_RQ_YN(str_LUGG_NO_FK1_OD, str_LUGG_NO_FK2_OD))
+                                m_strOdSentKey = "";
+                            return true;
+                        }
                     }
                     int n_START_BANK_FK2_OD = Convert.ToInt32(0 + m_msQPlc._pBdb.mDtMain.Rows[nRows]["START_BANK_FK2_OD"].ToString());
                     // @.크레인에는 1(왼쪽) / 2(오른쪽) 로 접어 보낸다.
@@ -1374,6 +1456,7 @@ namespace WCS_TASK_SC
                         }
 
                         m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 작업구분 : [" + Convert.ToString("" + n_JOB_TYP_OD) + "], SC 지시 실패";
+                        m_strOdTriedKey = strOdKey;     // 다시 붙은 뒤, 다시 쓰기 전에 크레인이 이미 받았는지 본다 (2026-12-08)
                         if (!InsertWcsLogPgr(m_strScNo, m_strLogMsg))
                         {
                             return false;
@@ -1392,10 +1475,63 @@ namespace WCS_TASK_SC
                         MakeMsg_Imp(strTitle + "SC정보변경요청 RECEIVE [" + m_msQPlc.RcvAsciiString + "]", m_nThNo);
                     }
 
-                    //성공 로그 남기기
-                    m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 작업구분 : [" + Convert.ToString("" + n_JOB_TYP_OD) + "], SC 지시 성공";
                     // @.PLC 에 썼다. 여기서부터는 실패해도 같은 지시를 다시 쓰지 않는다. 로그 저장 실패로는 멈추지 않는다. (2026-11-23)
                     m_strOdSentKey = strOdKey;
+                    m_strOdTriedKey = "";
+                    m_nOdSentResult = 0;
+
+                    /*
+                     * @.크레인이 지시를 받았는지 확인한다. (2026-12-08, 위 m_bOdConfirm 설명)
+                     *   작업번호가 없는 지시(홈복귀)는 번호로 가릴 수 없어 확인하지 않는다.
+                     *   읽기가 실패하면(통신 끊김) 그대로 돌아간다. m_strOdSentKey 가 남아 있어 다시 붙은 뒤 위에서 마저 가린다.
+                     */
+                    if (m_bOdConfirm && (n_LUGG_NO_FK1_OD != 0 || n_LUGG_NO_FK2_OD != 0))
+                    {
+                        int nCfT0 = Environment.TickCount;
+                        bool bTaken = false;
+                        while (true)
+                        {
+                            Thread.Sleep(200);
+                            if (!ScReadStatus()) return false;
+                            if (OdTaken(n_USE_FK_OD, n_LUGG_NO_FK1_OD, n_LUGG_NO_FK2_OD)) { bTaken = true; break; }
+                            if (unchecked(Environment.TickCount - nCfT0) >= m_nOdConfirmMs) break;
+                            // 수동 절단이면 여기서 가리지 않는다. m_strOdSentKey 가 남아 있어 다시 붙은 뒤 위에서 그때 읽은 값으로 가린다.
+                            if (m_bManualStop) return false;
+                        }
+
+                        if (!bTaken)
+                        {
+                            m_nOdSentResult = 2;
+                            m_nOdFailCount++;
+                            m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 작업구분 : [" + Convert.ToString("" + n_JOB_TYP_OD)
+                                        + "], SC 지시 실패 - 크레인이 지시를 받지 않았다. " + OdRdText() + " (연속 " + m_nOdFailCount + "번째) 보낸 값 : " + strWriteMsg;
+                            MakeMsg_Error(m_strLogMsg, m_nThNo);
+                            InsertWcsLogPgr(m_strScNo, m_strLogMsg);
+
+                            // 기존 ECS : 잇달아 지시가 먹지 않으면 비상정지를 걸어 사람을 부른다.
+                            if (m_bOdFailEstop && m_nOdFailCount >= m_nOdFailEstopCnt)
+                            {
+                                m_nOdFailCount = 0;
+                                bool bEs = UpdateSC_CMD_EMERGENCY();
+                                m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업지시 오류가 " + m_nOdFailEstopCnt + "번 이어져 비상정지를 낸다. [요청=" + (bEs ? "정상" : "실패") + "]";
+                                MakeMsg_Error(m_strLogMsg, m_nThNo);
+                                InsertWcsLogPgr(m_strScNo, m_strLogMsg);
+                            }
+
+                            if (!UpdateSC_OD_REJECT())
+                            {
+                                return false;       // m_strOdSentKey / m_nOdSentResult 가 남아 있어 다음 바퀴에는 DB 표시만 다시 한다
+                            }
+                            m_strOdSentKey = "";
+                            m_nOdSentResult = 0;
+                            return true;
+                        }
+                    }
+                    m_nOdSentResult = 1;
+                    m_nOdFailCount = 0;
+
+                    //성공 로그 남기기
+                    m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 작업구분 : [" + Convert.ToString("" + n_JOB_TYP_OD) + "], SC 지시 성공";
                     InsertWcsLogPgr(m_strScNo, m_strLogMsg);
 
                     /*
@@ -1415,6 +1551,7 @@ namespace WCS_TASK_SC
                         return false;       // m_strOdSentKey 가 남아 있어 다음 바퀴에는 DB 표시만 다시 한다
                     }
                     m_strOdSentKey = "";
+                    m_nOdSentResult = 0;
                 }
 
                 return true;
@@ -1509,7 +1646,9 @@ namespace WCS_TASK_SC
                 strSql += CRLF + "        ,DEST_LEVEL_FK2_RD       = :DEST_LEVEL_FK2_RD     ";
                 strSql += CRLF + "        ,SC_PLT_JOB_TYP_RD       = :SC_PLT_JOB_TYP_RD     ";
                 strSql += CRLF + "        ,READ_UPD_DT             = " + DbLang.SYSDATE + " ";
-                strSql += CRLF + "        ,OD_RQ_FLAG              = 'N'                    ";
+                // @.'F'(크레인이 받지 않은 지시, 2026-12-08)는 여기서 지우지 않는다. IO_SCH 의 ScOrderRejectCheck 가 작업을 되돌린 뒤 지운다.
+                //   여기서 지우면 IO_SCH 가 보기 전에 크레인 상태가 한 번 바뀌는 것만으로 표시가 사라져 작업이 SC 구동중(21)에 남는다.
+                strSql += CRLF + "        ,OD_RQ_FLAG              = CASE WHEN OD_RQ_FLAG = 'F' THEN 'F' ELSE 'N' END ";
                 if (m_blHostSendYN == true)
                 {
                     strSql += CRLF + "        ,HOST_SEND_YN             = 'N'               ";
@@ -1897,6 +2036,100 @@ namespace WCS_TASK_SC
         #endregion
 
         #region [UpdateSC_OD_RQ_YN] :: SC_DATA의 OD_RQ_YN = 'N'으로 업데이트
+        /*
+         * @.지시 수령 확인 (2026-12-08)
+         *
+         *   OdTaken : 크레인이 읽어 준 작업번호가 지시한 번호인가.
+         *     포크 사용 구분 0 = 포크#1 만 -> D112 / 1 = 포크#1,#2 -> D112 와 D122 둘 다 / 2 = 포크#2 만 -> D122
+         *     (기존 ECS : 포크#1 번호를 보고, 트윈이면 포크#2 번호도 본다)
+         */
+        private bool OdTaken(int nUseFk, int nLuggFk1, int nLuggFk2)
+        {
+            if (nUseFk == 2) return (m_nRdLuggFk2 == nLuggFk2);
+            if (nUseFk == 1) return (m_nRdLuggFk1 == nLuggFk1 && m_nRdLuggFk2 == nLuggFk2);
+            return (m_nRdLuggFk1 == nLuggFk1);
+        }
+
+        private string OdRdText()
+        {
+            return "[크레인 작업번호 D112=" + m_nRdLuggFk1 + " D122=" + m_nRdLuggFk2 + ", 에러코드 D105=" + m_nRdErrCode.ToString("0000") + "]";
+        }
+
+        /*
+         * UpdateSC_OD_REJECT : 크레인이 지시를 받지 않았다.
+         *   OD_RQ_YN 을 'N' 으로 내려 같은 지시를 다시 쓰지 않게 하고, OD_RQ_FLAG 를 'F' 로 적는다.
+         *   내부 작업번호(ITN_LUGG_FK1/2)는 건드리지 않는다. (크레인이 들고 있지 않은 번호를 적지 않는다)
+         *   IO_SCH 의 ScOrderRejectCheck 가 'F' 를 보고 작업을 지시 전 상태로 되돌린 뒤 'N' 으로 지운다.
+         */
+        public bool UpdateSC_OD_REJECT()
+        {
+            try
+            {
+                m_msQPlc._pBdb.BeginTrans();
+
+                strSql = "";
+                strSql += CRLF + "UPDATE SC_DATA                                ";
+                strSql += CRLF + "   SET OD_RQ_YN      = 'N'                    ";
+                strSql += CRLF + "       ,OD_RQ_FLAG   = 'F'                    ";
+                strSql += CRLF + "       ,WRITE_UPD_DT = " + DbLang.SYSDATE + " ";
+                strSql += CRLF + " WHERE WH_TYP = :WH_TYP                       ";
+                strSql += CRLF + "   AND PLC_NO = :PLC_NO                       ";
+                strSql += CRLF + "   AND SC_NO = :SC_NO                         ";
+
+                m_msQPlc._pBdb.mComMain.CommandType = CommandType.Text;
+                m_msQPlc._pBdb.mComMain.Parameters.Clear();
+                m_msQPlc._pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR, 255).Value = m_strWh_typ;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("PLC_NO", DbLang.VARCHAR, 255).Value = m_strPlc_No;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("SC_NO", DbLang.VARCHAR, 255).Value = m_strScNo;
+                nSelCnt = m_msQPlc._pBdb.ExcuteNonQry(strSql);
+
+                if (nSelCnt < 0)
+                {
+                    m_msQPlc._pBdb.Rollback();
+                    MakeMsg_Error("[UpdateSC_OD_REJECT]:: Error:OD_RQ_FLAG 변경 실패 ", m_nThNo);
+                    return false;
+                }
+
+                m_msQPlc._pBdb.Commit();
+                return true;
+            }
+            catch (Exception)
+            {
+                m_msQPlc._pBdb.Rollback();
+                MakeMsg_Error("[UpdateSC_OD_REJECT]:: Error:OD_RQ_FLAG 변경 실패 ", m_nThNo);
+                return false;
+            }
+        }
+
+        /*
+         * UpdateSC_CMD_EMERGENCY : 비상정지 요청을 적는다. 다음 바퀴에 SC_CMD_RQ_YN 이 D199 에 1 을 쓴다.
+         *   앞 명령이 아직 남아 있어도 비상정지가 먼저이므로 덮어쓴다.
+         */
+        public bool UpdateSC_CMD_EMERGENCY()
+        {
+            try
+            {
+                strSql = "";
+                strSql += CRLF + "UPDATE SC_DATA                                ";
+                strSql += CRLF + "   SET CMD_RQ_ID     = 'EMERGENCY'            ";
+                strSql += CRLF + "       ,CMD_RQ_YN    = 'Y'                    ";
+                strSql += CRLF + " WHERE WH_TYP = :WH_TYP                       ";
+                strSql += CRLF + "   AND PLC_NO = :PLC_NO                       ";
+                strSql += CRLF + "   AND SC_NO = :SC_NO                         ";
+
+                m_msQPlc._pBdb.mComMain.CommandType = CommandType.Text;
+                m_msQPlc._pBdb.mComMain.Parameters.Clear();
+                m_msQPlc._pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR, 255).Value = m_strWh_typ;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("PLC_NO", DbLang.VARCHAR, 255).Value = m_strPlc_No;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("SC_NO", DbLang.VARCHAR, 255).Value = m_strScNo;
+                return (m_msQPlc._pBdb.ExcuteNonQry(strSql) > 0);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         public bool UpdateSC_OD_RQ_YN(string pITN_LUGG_FK1, string pITN_LUGG_FK2)
         {
             try
