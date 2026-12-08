@@ -9,6 +9,9 @@ namespace TSK_COMM_IOSCH
 {
     /*
      * cIniOpener :: 이 프로그램이 맨 처음 참조하는 INI 파일을 메모장으로 열어 주는 버튼.
+     *                 그 옆에 "실행폴더 열기" 버튼도 함께 붙인다. (2026-12-08)
+     *                 지금 돌고 있는 실행 파일이 있는 폴더를 탐색기로 연다. 같은 프로그램이 여러 곳에
+     *                 복사돼 있을 때 어느 것이 돌고 있는지 바로 확인할 수 있다.
      *
      *   현장에서 설정을 확인하거나 고칠 때 탐색기로 실행 폴더를 찾아 들어가야 했다.
      *   화면에 버튼 하나를 두어 바로 열 수 있게 한다.
@@ -100,11 +103,164 @@ namespace TSK_COMM_IOSCH
 
                 frm.Controls.Add(btn);
                 btn.BringToFront();
+                PlaceFolderButton(frm, btn);
                 return;
             }
 
             // 그래도 자리가 없으면 폼을 키워 아래에 전용 띠를 만든다.
             PlaceInNewStrip(frm, btn);
+            PlaceFolderButton(frm, btn);
+        }
+
+        /*
+         * PlaceFolderButton :: "실행폴더 열기" 버튼을 붙인다.
+         *   INI 열기 버튼을 먼저 놓은 뒤에 부른다. 빈 자리를 같은 방법으로 찾으므로 보통은 INI 열기 왼쪽에 놓인다.
+         *   INI 열기가 전용 띠에 놓였으면 같은 띠의 왼쪽에 둔다.
+         */
+        private static void PlaceFolderButton(Form frm, Button btnIni)
+        {
+            Button btn = new Button();
+            btn.Name = "btnOpenExeDir";
+            btn.TabStop = false;
+            btn.UseVisualStyleBackColor = true;
+            btn.Click += new EventHandler(OnClickOpenExeDir);
+
+            Panel pnl = btnIni.Parent as Panel;
+            if (pnl != null && pnl.Name == "pnlOpenIni")
+            {
+                btn.Size = new Size(BTN_W, BTN_H);
+                btn.Text = "실행폴더 열기";
+                btn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                btn.Location = new Point(btnIni.Left - BTN_W - GAP, btnIni.Top);
+                pnl.Controls.Add(btn);
+                return;
+            }
+
+            // 놓을 크기와 글자를 정한다. 좁은 자리에서는 글자를 줄이고, 그래도 안 되면 글꼴을 조금 작게 한다.
+            Point pt = Point.Empty;
+            bool bFound = false;
+            Font fntSmall = new Font(frm.Font.FontFamily, 8f, FontStyle.Regular);
+
+            // 먼저 INI 열기 바로 옆(왼쪽, 오른쪽, 위, 아래)이 비어 있는지 본다.
+            Size[] beside = new Size[] { new Size(BTN_W, BTN_H), new Size(78, 22), new Size(72, 22), new Size(64, BTN_H) };
+            Font[] fonts = new Font[] { frm.Font, frm.Font, frm.Font, fntSmall };
+            for (int i = 0; i < beside.Length && !bFound; i++)
+            {
+                string strLabel = LabelFor(fonts[i], beside[i]);
+                if (strLabel != null && FindSpotBeside(frm, btnIni, beside[i], out pt))
+                {
+                    btn.Size = beside[i];
+                    btn.Font = fonts[i];
+                    btn.Text = strLabel;
+                    bFound = true;
+                }
+            }
+
+            // 옆에 자리가 없으면 화면 전체에서 빈 자리를 찾는다.
+            Size[] sizes = new Size[] { new Size(BTN_W, BTN_H), new Size(78, 22), new Size(64, 20) };
+            for (int i = 0; i < sizes.Length && !bFound; i++)
+            {
+                Font fnt = (sizes[i].Width > 64) ? frm.Font : fntSmall;
+                string strLabel = LabelFor(fnt, sizes[i]);
+                if (strLabel != null && FindFreeSpot(frm, sizes[i], out pt))
+                {
+                    btn.Size = sizes[i];
+                    btn.Font = fnt;
+                    btn.Text = strLabel;
+                    bFound = true;
+                }
+            }
+
+            new ToolTip().SetToolTip(btn, "지금 돌고 있는 프로그램의 폴더를 연다");
+
+            if (bFound)
+            {
+                btn.Location = pt;
+                AnchorStyles anchor = AnchorStyles.None;
+                anchor |= (pt.X > frm.ClientSize.Width / 2) ? AnchorStyles.Right : AnchorStyles.Left;
+                anchor |= (pt.Y > frm.ClientSize.Height / 2) ? AnchorStyles.Bottom : AnchorStyles.Top;
+                btn.Anchor = anchor;
+                frm.Controls.Add(btn);
+                btn.BringToFront();
+                return;
+            }
+
+            // 빈 자리가 없으면 폼을 키워 아래에 전용 띠를 만든다.
+            btn.Size = new Size(BTN_W, BTN_H);
+            btn.Text = "실행폴더 열기";
+            PlaceInNewStrip(frm, btn);
+        }
+
+        // 이 크기에 잘리지 않고 들어가는 버튼 글자. 폼마다 글꼴이 달라 재서 정한다. 둘 다 안 들어가면 null.
+        private static string LabelFor(Font fnt, Size sz)
+        {
+            string[] labels = new string[] { "실행폴더 열기", "폴더 열기" };
+            for (int i = 0; i < labels.Length; i++)
+            {
+                if (TextRenderer.MeasureText(labels[i], fnt).Width + 6 <= sz.Width)
+                    return labels[i];
+            }
+            return null;
+        }
+
+        // 기준 버튼의 왼쪽 / 오른쪽 / 위 / 아래 중 다른 컨트롤과 겹치지 않고 화면 안에 드는 자리.
+        private static bool FindSpotBeside(Form frm, Button anchorBtn, Size sz, out Point result)
+        {
+            result = Point.Empty;
+            if (anchorBtn.Parent != frm)
+                return false;
+
+            List<Rectangle> used = new List<Rectangle>();
+            CollectBlockers(frm, Point.Empty, used);
+
+            Rectangle a = anchorBtn.Bounds;
+            Point[] cand = new Point[]
+            {
+                new Point(a.Left - sz.Width - GAP, a.Top),
+                new Point(a.Right + GAP, a.Top),
+                new Point(a.Right - sz.Width, a.Top - sz.Height - GAP),
+                new Point(a.Right - sz.Width, a.Bottom + GAP)
+            };
+
+            for (int i = 0; i < cand.Length; i++)
+            {
+                Rectangle r = new Rectangle(cand[i], sz);
+                if (!frm.ClientRectangle.Contains(r))
+                    continue;
+
+                // 옆자리는 간격을 조금만 두고 본다
+                Rectangle probe = Rectangle.Inflate(r, 2, 2);
+                bool bHit = false;
+                for (int k = 0; k < used.Count; k++)
+                {
+                    if (used[k].IntersectsWith(probe))
+                    {
+                        bHit = true;
+                        break;
+                    }
+                }
+                if (!bHit)
+                {
+                    result = cand[i];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void OnClickOpenExeDir(object sender, EventArgs e)
+        {
+            try
+            {
+                // 지금 돌고 있는 실행 파일의 폴더. (작업 폴더가 아니라 exe 가 있는 곳)
+                string strDir = Application.StartupPath;
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + strDir + "\"") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("실행 폴더를 열지 못했습니다." + Environment.NewLine + ex.Message,
+                                "실행폴더 열기", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         private static void PlaceInNewStrip(Form frm, Button btn)
