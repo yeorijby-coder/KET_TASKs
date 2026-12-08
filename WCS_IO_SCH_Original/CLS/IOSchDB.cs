@@ -1607,7 +1607,10 @@ namespace TSK_COMM_IOSCH
             //            + cDefApp.CRLF + "    AND SD.UCSTATUS_RD      = '" + SC_STA_WAIT + "'         "
             + cDefApp.CRLF + "    AND COALESCE(NULLIF(BTRIM(SD.UCSTATUS_RD, " + SQL_WS + "), ''), '0')    IN ('" + SC_STA_IDLE + "','" + SC_STA_WAIT + "')"
             + cDefApp.CRLF + "    AND COALESCE(NULLIF(BTRIM(SD.ERR_CODE_RD, " + SQL_WS + "), ''), '0')    IN ('0','0000')  "
-            + cDefApp.CRLF + "    AND COALESCE(NULLIF(BTRIM(SD.ITN_LUGG_FK1, " + SQL_WS + "), ''), '0')   IN ('0','0000')  ";
+            + cDefApp.CRLF + "    AND COALESCE(NULLIF(BTRIM(SD.ITN_LUGG_FK1, " + SQL_WS + "), ''), '0')   IN ('0','0000')  "
+            // @.크레인이 받지 않은 지시(OD_RQ_FLAG 'F')를 ScOrderRejectCheck 가 아직 정리하지 않았으면 새 지시를 내지 않는다. (2026-12-08)
+            //   새 지시가 SC_DATA 의 지시 칸을 덮으면 어느 작업을 되돌려야 하는지 알 수 없게 된다.
+            + cDefApp.CRLF + "    AND COALESCE(SD.OD_RQ_FLAG, 'N') <> 'F'                  ";
 //            + cDefApp.CRLF + "    AND COALESCE(NULLIF(BTRIM(SD.LUGG_NO_FK1_RD, " + SQL_WS + "), ''), '0') IN ('0','0000')  ";
         /*
          * 크레인이 읽어 준 작업번호(LUGG_NO_FK1_RD)는 보지 않는다.
@@ -4893,6 +4896,7 @@ namespace TSK_COMM_IOSCH
                 strSql += CRLF + "  WHERE WH_TYP              = :WH_TYP                  ";
                 strSql += CRLF + "    AND SC_NO               = :SC_NO                   ";
                 strSql += CRLF + "    AND OD_RQ_YN            = 'N'                      ";
+                strSql += CRLF + "    AND COALESCE(OD_RQ_FLAG, 'N') <> 'F'               ";   // 받지 않은 지시가 아직 정리되지 않았으면 덮어쓰지 않는다 (2026-12-08, ScOrderRejectCheck)
                 strSql += CRLF + "    AND COALESCE(NULLIF(BTRIM(ERR_CODE_RD, " + SQL_WS + "), ''), '0') IN ('0','00','000','0000')                   ";
 
                 _pBdb.mComMain.CommandType = CommandType.Text;
@@ -5606,6 +5610,129 @@ namespace TSK_COMM_IOSCH
             }
             catch (Exception ex) { pRTN_MSG = "[ScAutoRecover]" + ex.Message; return false; }
         }
+        /*
+         * 크레인이 받지 않은 지시 되돌리기 (2026-12-08)
+         *
+         *   지시를 SC_DATA 에 적는 순간 작업은 이미 SC 구동중(21)이다. SC_TASK 가 그 지시를 PLC 에 쓴 뒤 크레인이 받았는지
+         *   (D112 작업번호가 지시한 번호가 되는지) 확인하고, 받지 않았으면 내부 작업번호를 적지 않고 OD_RQ_FLAG 를 'F' 로 둔다.
+         *   (예: 크레인이 받은 값을 검사하다 0203 "작업대 용도 이상" 으로 거부)
+         *   여기서 그 'F' 를 보고 작업을 지시 전 상태로 되돌린다. 기존 ECS 는 받은 것을 확인한 뒤에야 작업 상태를 올렸으므로
+         *   결과가 같아진다. 크레인이 다시 지시를 받을 수 있게 되면(에러 해제, ACTIVE) 평소 지시 루틴이 다시 낸다.
+         *
+         *     되돌릴 상태 : 입고 지시(JOB_TYP_OD 1)는 CV 구동중(11) - 화물이 입고 H/S 에 있는 상태
+         *                  출고 / 랙투랙 지시는 SC 구동요구(20)
+         *     크레인이 이미 들고 있는 작업(ITN_LUGG_FK1/2 와 같은 번호, 이중입고 재지정을 다시 쓴 경우)은 되돌리지 않는다.
+         *     홈복귀처럼 작업번호가 없는 지시는 되돌릴 작업이 없으므로 표시만 지운다.
+         *
+         *   공통 스레드와 층 스레드가 같이 불러도 된다. OD_RQ_FLAG 를 'F' -> 'N' 으로 바꾼 쪽만 되돌리기를 한다.
+         *   'F' 가 남아 있는 동안에는 그 호기에 새 지시를 내지 않는다. (SQL_SC_READY, UpdateScData)
+         */
+        public bool ScOrderRejectCheck(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
+        {
+            pRTN_MSG = "";
+            try
+            {
+                string strSql = "";
+                strSql += CRLF + " SELECT SD.SC_NO, SD.JOB_TYP_OD, SD.LUGG_NO_FK1_OD, SD.LUGG_NO_FK2_OD, SD.ITN_LUGG_FK1, SD.ITN_LUGG_FK2 ";
+                strSql += CRLF + "      , SD.ERR_CODE_RD, SD.LUGG_NO_FK1_RD                                              ";
+                strSql += CRLF + "   FROM SC_DATA SD                                                                     ";
+                strSql += CRLF + "  WHERE SD.WH_TYP = :WH_TYP                                                            ";
+                strSql += CRLF + "    AND COALESCE(SD.OD_RQ_FLAG,'N') = 'F'                                              ";
+                strSql += CRLF + "    AND COALESCE(SD.OD_RQ_YN,'N')   = 'N'                                              ";
+                strSql += CRLF + "  ORDER BY SD.SC_NO                                                                    ";
+                _pBdb.mComMain.CommandType = CommandType.Text;
+                _pBdb.mComMain.Parameters.Clear();
+                _pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR).Value = strWH_TYP;
+                int nCnt = _pBdb.ExcuteQry(strSql);
+                if (nCnt < 0) { pRTN_MSG = "[ScOrderRejectCheck]" + _pBdb.ErrMsg; return false; }
+                if (nCnt == 0) return true;
+
+                DataTable dt = _pBdb.mDtMain.Copy();
+                for (int i = 0; i < dt.Rows.Count; i++)
+                {
+                    string strSC     = dt.Rows[i]["SC_NO"].ToString().Trim();
+                    string strJobOd  = dt.Rows[i]["JOB_TYP_OD"].ToString().Trim();
+                    string strErr    = dt.Rows[i]["ERR_CODE_RD"].ToString().Trim();
+                    string strRdLugg = dt.Rows[i]["LUGG_NO_FK1_RD"].ToString().Trim();
+                    string strItn1   = dt.Rows[i]["ITN_LUGG_FK1"].ToString().Trim().TrimStart('0');
+                    string strItn2   = dt.Rows[i]["ITN_LUGG_FK2"].ToString().Trim().TrimStart('0');
+                    string[] astrOd  = { dt.Rows[i]["LUGG_NO_FK1_OD"].ToString().Trim().TrimStart('0'),
+                                         dt.Rows[i]["LUGG_NO_FK2_OD"].ToString().Trim().TrimStart('0') };
+                    string strPrev   = (strJobOd == SC_CMD_STORE) ? ST_CV_RUN : ST_SC_WAIT;
+                    string strBack   = "";
+
+                    _pBdb.BeginTrans();
+
+                    // 이 호기의 'F' 를 내가 가져간다. 다른 스레드가 먼저 가져갔으면 0건이다.
+                    strSql = "";
+                    strSql += CRLF + " UPDATE SC_DATA                          ";
+                    strSql += CRLF + "    SET OD_RQ_FLAG = 'N'                 ";
+                    strSql += CRLF + "  WHERE WH_TYP     = :WH_TYP             ";
+                    strSql += CRLF + "    AND SC_NO      = :SC_NO              ";
+                    strSql += CRLF + "    AND OD_RQ_FLAG = 'F'                 ";
+                    strSql += CRLF + "    AND COALESCE(OD_RQ_YN,'N') = 'N'     ";
+                    _pBdb.mComMain.CommandType = CommandType.Text;
+                    _pBdb.mComMain.Parameters.Clear();
+                    _pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR).Value = strWH_TYP;
+                    _pBdb.mComMain.Parameters.Add("SC_NO",  DbLang.VARCHAR).Value = strSC;
+                    int n = _pBdb.ExcuteNonQry(strSql);
+                    if (n < 0) { pRTN_MSG = "[ScOrderRejectCheck]" + _pBdb.ErrMsg; _pBdb.Rollback(); return false; }
+                    if (n == 0) { _pBdb.Rollback(); continue; }
+
+                    bool bFail = false;
+                    for (int k = 0; k < astrOd.Length && !bFail; k++)
+                    {
+                        string strOd = astrOd[k];
+                        if (strOd == "") continue;                                  // 작업번호 없는 지시(홈복귀) / 안 쓴 포크
+                        if (strOd == strItn1 || strOd == strItn2) continue;        // 크레인이 이미 들고 있는 작업 (재지정을 다시 쓴 경우)
+
+                        strSql = "";
+                        strSql += CRLF + " SELECT JM.LUGG_NO, JM.JOB_TYP               ";
+                        strSql += CRLF + "   FROM JOB_MST JM                           ";
+                        strSql += CRLF + "  WHERE JM.WH_TYP     = :WH_TYP              ";
+                        strSql += CRLF + "    AND JM.JOB_STATUS = '" + ST_SC_RUN + "'  ";
+                        strSql += CRLF + "    AND COALESCE(NULLIF(LTRIM(BTRIM(JM.LUGG_NO, " + SQL_WS + "), '0'), ''), '0') = :LUGG_NO ";
+                        _pBdb.mComMain.CommandType = CommandType.Text;
+                        _pBdb.mComMain.Parameters.Clear();
+                        _pBdb.mComMain.Parameters.Add("WH_TYP",  DbLang.VARCHAR).Value = strWH_TYP;
+                        _pBdb.mComMain.Parameters.Add("LUGG_NO", DbLang.VARCHAR).Value = strOd;
+                        int nJob = _pBdb.ExcuteQry(strSql);
+                        if (nJob < 0) { pRTN_MSG = "[ScOrderRejectCheck]" + _pBdb.ErrMsg; bFail = true; break; }
+                        if (nJob == 0) continue;                                    // 작업이 21 이 아니거나 없다 (취소 등)
+
+                        string strLugg   = _pBdb.mDtMain.Rows[0]["LUGG_NO"].ToString();
+                        string strJobTyp = _pBdb.mDtMain.Rows[0]["JOB_TYP"].ToString();
+                        string strMsgJob = "";
+                        if (UPDATE_JOB_DATA(strPrev, strLugg, strWH_TYP, strJobTyp, ref strMsgJob) == false)
+                        {
+                            pRTN_MSG = "[ScOrderRejectCheck]" + strMsgJob;
+                            bFail = true;
+                            break;
+                        }
+                        strBack += (strBack == "" ? "" : ", ") + strLugg.Trim();
+                    }
+                    if (bFail) { _pBdb.Rollback(); return false; }
+
+                    _pBdb.Commit();
+
+                    string strMsg = "[ScOrderRejectCheck]" + strSC + "호기가 지시를 받지 않았습니다. [크레인 작업번호:" + strRdLugg + "][에러코드:" + (strErr == "" ? "0" : strErr) + "] ";
+                    if (strBack != "")
+                        strMsg += "작업 " + strBack + " 을(를) " + (strPrev == ST_CV_RUN ? "CV 구동중(11)" : "SC 구동요구(20)") + " 으로 되돌렸습니다. 크레인이 지시를 받을 수 있게 되면 다시 지시합니다.";
+                    else
+                        strMsg += "되돌릴 작업은 없습니다.";
+                    InsertLog(strWH_TYP, strMsg, "", "", (strBack == "" ? "" : astrOd[0]), strPrev, "", strSC);
+                    MakeMsg(strMsg);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { _pBdb.Rollback(); } catch { }
+                pRTN_MSG = "[ScOrderRejectCheck]" + ex.Message;
+                return false;
+            }
+        }
+
         /*
          * 이중입고 / 공출고 재지정 뒤처리 (2026-11-05) - 기존 ECS CSc::ErrorRoutine 을 옮긴 것
          *

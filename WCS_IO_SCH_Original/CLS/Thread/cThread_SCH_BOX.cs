@@ -169,6 +169,7 @@ namespace TSK_COMM_IOSCH
 
                     // ── 크레인(SC) : 레거시 CSc::StoreRoutine(RANK_1) / RetrieveRoutine(RANK_2)
                     RunSchFunc(ScCompleteCheck4);       // 크레인 작업 완료 -> 29
+                    RunSchFunc(ScOrderRejectCheck);     // SC reject -> job back (2026-12-08)
                     /*
                      * @.출고 H/S 쓰기 지연 줄이기 (2026-10-16)
                      *   크레인 완료(29)를 본 바로 그 주기에 출고 H/S 목적지 쓰기까지 낸다.
