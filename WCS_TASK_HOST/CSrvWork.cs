@@ -1515,12 +1515,16 @@ namespace TSK_HostCom
 
             m_BDb.BeginTrans();
 
+            // @.ExcuteNonQry 는 실행 직전에 파라미터를 지워서 @LUGG_NO 가 글자 그대로 DB 에 갔다(42883).
+            //   앞의 조회가 넣은 LUGG_NO 를 비우고, 파라미터를 지우지 않는 ExcuteNonQry_Par 로 실행한다. (2026-12-08)
+            m_BDb.ParamsClear();
+
             m_strSql = "";
             m_strSql += modDefApp.CRLF + "     UPDATE JOB_MST       ";
-            m_strSql += modDefApp.CRLF + "        SET JOB_PRIORITY  = '" + strPriority + "'     ";
+            m_strSql += modDefApp.CRLF + "        SET JOB_PRIORITY  = " + m_BDb.ParamsAdd("JOB_PRIORITY", strPriority);
             m_strSql += modDefApp.CRLF + "      WHERE LUGG_NO       = " + m_BDb.ParamsAdd("LUGG_NO", strLuggNo);
 
-            m_iSelCnt = m_BDb.ExcuteNonQry(m_strSql);
+            m_iSelCnt = m_BDb.ExcuteNonQry_Par(ref m_strSql);
 
             if (m_iSelCnt != 1)
             {
