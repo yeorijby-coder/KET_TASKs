@@ -133,9 +133,14 @@ namespace WCS_TASK_SC
          *   크레인은 지시를 받아들이면 D171 ~ 을 D111 ~ 로 옮긴다. 그래서 쓴 뒤 D112(포크#1) / D122(포크#2) 작업번호가
          *   지시한 번호가 되는지 본다. 기존 ECS 는 2초 뒤 한 번 읽었고, 여기서는 그 시간 동안 짧게 되풀이해 읽어
          *   받아들인 것이 보이면 바로 끝낸다. (정상 지시가 2초씩 늦어지지 않게)
-         *     받았다      : 지금처럼 OD_RQ_YN = 'N', 내부 작업번호 기록, OD_RQ_FLAG = 'Y'
-         *     받지 않았다 : OD_RQ_YN = 'N', OD_RQ_FLAG = 'F'. 내부 작업번호는 건드리지 않는다.
-         *                   IO_SCH 가 'F' 를 보고 작업을 지시 전 상태로 되돌린다. 크레인이 정상이 되면 다시 지시된다.
+         *     받았다      : OD_RQ_YN = 'N', 내부 작업번호 기록, OD_RQ_FLAG = 'A'
+         *                   IO_SCH 가 'A' 를 보고 작업을 SC 구동중(21)으로 올린다. (지시만으로는 21 로 올리지 않는다. 2026-12-10)
+         *     아직 안 받았다 : OD_RQ_YN = 'N', OD_RQ_FLAG = 'F' (수령 대기). 작업 상태는 지시 전 그대로다.
+         *                   크레인은 거부한 지시를 들고 있다가 에러를 풀면 실행한다. (2026-12-10 904호기 작업 1817 : 6분 뒤 실행)
+         *                   그래서 5초에서 끊지 않고 ScPendingOrderCheck 가 계속 지켜본다. 끝나는 경우는
+         *                     가) D112 / D122 가 지시한 번호가 됐다          -> 내부 작업번호 기록, 'A'
+         *                     나) 에러 없이 액티브 대기가 OD_RELEASE_MS 이어졌다 -> 크레인이 들고 있지 않다. 'N' (IO 가 다시 지시)
+         *                     다) 작업자가 삭제(DELFK)했다                  -> 'N'
          *     받지 않은 것이 잇달아 OD_FAIL_ESTOP_CNT 번이면 비상정지(EMERGENCY)를 낸다. (기존 ECS 의 5번째 비상정지)
          *
          *   WCS_DB.INI [SC_OD] (호기별로 다르게 하려면 [COMM<n>] 에 같은 키)
@@ -146,7 +151,19 @@ namespace WCS_TASK_SC
          *                                 쓰기 자체가 실패했을 때도 이 시간 뒤 크레인 작업번호를 읽어, 지시한 번호면 받은 것으로 처리한다.
          *     OD_FAIL_ESTOP      = 1      잇달아 실패하면 비상정지를 낸다 (기존 ECS [AUTO_SC_EMERENCY] EStop)
          *     OD_FAIL_ESTOP_CNT  = 5      몇 번째에 내는가
+         *     OD_RELEASE_MS      = 5000   수령 대기 중에 에러 없는 액티브 대기가 이만큼 이어지면 대기를 푼다 (2026-12-10)
          */
+        private int m_nOdReleaseMs = 5000;
+        private int m_nPendChkTick = 0;         // 수령 대기를 마지막으로 확인한 시각
+        private int m_nPendIdleTick = 0;        // 수령 대기 중에 크레인이 정상 대기로 보이기 시작한 시각. 0 = 아니다
+        private bool m_bRdIdle = false;         // 방금 읽은 크레인이 온라인 / 자동 / 액티브 / 대기 / 에러 없음 인가
+        private byte[] m_byRdRaw = new byte[72];    // 방금 읽은 D95 ~ D130 원본 (0203 기록용)
+        private int m_nDiagPrevErr = 0;         // 0203 이 새로 뜬 순간을 가리려고 앞의 에러코드를 둔다
+        private string m_strDiagOrder = null;   // 마지막으로 0203 기록을 남긴 지시
+        private int m_nDiagTick = 0;            // 그 시각
+        private string m_strPrevOrder = "";     // 바로 앞 지시 (0203 기록용)
+        private string m_strCurOrder = "";      // 지금 지시
+        private string m_strCurOrderLugg = "";
         private bool m_bOdConfirm = true;
         private int m_nOdConfirmMs = 2000;
         private int m_nOdRecheckMs = 3000;
@@ -265,6 +282,8 @@ namespace WCS_TASK_SC
             m_bOdFailEstop = (cDefApi.GsGetScOdInt(m_nThNo, "OD_FAIL_ESTOP", 1) != 0);
             m_nOdFailEstopCnt = cDefApi.GsGetScOdInt(m_nThNo, "OD_FAIL_ESTOP_CNT", 5);
             if (m_nOdFailEstopCnt < 1) m_nOdFailEstopCnt = 1;
+            m_nOdReleaseMs = cDefApi.GsGetScOdInt(m_nThNo, "OD_RELEASE_MS", 5000);
+            if (m_nOdReleaseMs < 1000) m_nOdReleaseMs = 1000;
         }
 
         #region Thread_Doing
@@ -477,6 +496,7 @@ namespace WCS_TASK_SC
 
                         int nScT0 = Environment.TickCount;
                         if (!ScReadStatus()) goto EXIT_LBL;
+                        ScPendingOrderCheck();      // 수령 대기 중인 지시를 지켜본다 (2026-12-10)
                         int nScT1 = Environment.TickCount;
 
                         if (!SC_CMD_RQ_YN()) goto EXIT_LBL;
@@ -575,6 +595,14 @@ namespace WCS_TASK_SC
                 m_nRdErrCode = (byRxBuff[21] << 8) + byRxBuff[20];     // D105
                 m_nRdLuggFk1 = (byRxBuff[35] << 8) + byRxBuff[34];     // D112
                 m_nRdLuggFk2 = (byRxBuff[55] << 8) + byRxBuff[54];     // D122
+                Array.Copy(byRxBuff, 0, m_byRdRaw, 0, m_byRdRaw.Length);
+                {
+                    int nRdOnline = (byRxBuff[1] << 8) + byRxBuff[0];       // D95  1 = 온라인
+                    int nRdAuto   = byRxBuff[10];                           // D100 1 = 자동
+                    int nRdStatus = (byRxBuff[13] << 8) + byRxBuff[12];     // D101 0, 1 = 대기
+                    int nRdActive = (byRxBuff[29] << 8) + byRxBuff[28];     // D109 1 = 액티브
+                    m_bRdIdle = (nRdOnline == 1 && nRdAuto == 1 && nRdActive == 1 && (nRdStatus == 0 || nRdStatus == 1) && m_nRdErrCode == 0);
+                }
 
                 //설비 통신상태 업데이트(Y)
                 Communication("Y", m_strWh_typ, m_strEqmtTyp, m_strPlc_No);
@@ -869,6 +897,11 @@ namespace WCS_TASK_SC
                 m_blHostErrSendYN = false;
                 //설비 통신상태 업데이트
                 Communication("Y", m_strWh_typ, m_strEqmtTyp, m_strPlc_No);
+
+                // @.0203(지상반 수신 데이터 중 작업대 용도 이상)이 새로 뜬 순간의 상황을 남긴다. (2026-12-10)
+                if (m_nRdErrCode == 203 && m_nDiagPrevErr != 203)
+                    LogErr0203();
+                m_nDiagPrevErr = m_nRdErrCode;
             }
             catch (Exception ex)
             {
@@ -1444,6 +1477,20 @@ namespace WCS_TASK_SC
                     //쓸 내용 및 메세지 표시.
                     MakeMsg_Imp(strTitle + strWriteMsg, m_nThNo);
 
+                    // @.0203 기록용으로 이번 지시와 바로 앞 지시를 들고 있는다. 같은 작업을 다시 쓰는 것이면 앞 지시는 그대로 둔다. (2026-12-10)
+                    {
+                        if (m_strCurOrderLugg != str_LUGG_NO_FK1_OD)
+                            m_strPrevOrder = m_strCurOrder;
+                        m_strCurOrderLugg = str_LUGG_NO_FK1_OD;
+                        m_strCurOrder = DateTime.Now.ToString("HH:mm:ss") + " 작업 " + n_LUGG_NO_FK1_OD + " 구분(D171)=" + n_JOB_TYP_OD + " 포크(D181)=" + n_USE_FK_OD
+                            + " 출발(열" + n_START_BANK_FK1_OD + " 번지" + n_START_BAY_FK1_OD + " 단" + n_START_LEVEL_FK1_OD + " 작업대D176=" + n_START_HSPOS_FK1_OD + ")"
+                            + " 도착(열" + n_DEST_BANK_FK1_OD + " 번지" + n_DEST_BAY_FK1_OD + " 단" + n_DEST_LEVEL_FK1_OD + " 작업대D180=" + n_DEST_HSPOS_FK1_OD + ")";
+                        if (n_LUGG_NO_FK2_OD != 0)
+                            m_strCurOrder += " / 포크#2 작업 " + n_LUGG_NO_FK2_OD
+                                + " 출발(열" + n_START_BANK_FK2_OD + " 번지" + n_START_BAY_FK2_OD + " 단" + n_START_LEVEL_FK2_OD + " 작업대=" + n_START_HSPOS_FK2_OD + ")"
+                                + " 도착(열" + n_DEST_BANK_FK2_OD + " 번지" + n_DEST_BAY_FK2_OD + " 단" + n_DEST_LEVEL_FK2_OD + " 작업대=" + n_DEST_HSPOS_FK2_OD + ")";
+                    }
+
                     if (m_msQPlc.WRITE((byte)MelsecQ3E_UnitType.MELSECQ_CMD_WORD_UNIT,
                                                        (byte)MelsecQ3E_UnitType_DEVICE.MELSECQ_DEVICE_CODE_D,
                                                        nWriteAddr,
@@ -1544,7 +1591,7 @@ namespace WCS_TASK_SC
                             m_nOdSentResult = 2;
                             m_nOdFailCount++;
                             m_strLogMsg = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + str_LUGG_NO_FK1_OD + "], 작업구분 : [" + Convert.ToString("" + n_JOB_TYP_OD)
-                                        + "], SC 지시 실패 - 크레인이 지시를 받지 않았다. " + OdRdText() + " (연속 " + m_nOdFailCount + "번째) 보낸 값 : " + strWriteMsg;
+                                        + "], SC 지시 수령 대기 - 크레인이 지시를 받지 않았다. 계속 지켜본다. " + OdRdText() + " (연속 " + m_nOdFailCount + "번째) 보낸 값 : " + strWriteMsg;
                             MakeMsg_Error(m_strLogMsg, m_nThNo);
                             InsertWcsLogPgr(m_strScNo, m_strLogMsg);
 
@@ -1686,9 +1733,9 @@ namespace WCS_TASK_SC
                 strSql += CRLF + "        ,DEST_LEVEL_FK2_RD       = :DEST_LEVEL_FK2_RD     ";
                 strSql += CRLF + "        ,SC_PLT_JOB_TYP_RD       = :SC_PLT_JOB_TYP_RD     ";
                 strSql += CRLF + "        ,READ_UPD_DT             = " + DbLang.SYSDATE + " ";
-                // @.'F'(크레인이 받지 않은 지시, 2026-12-08)는 여기서 지우지 않는다. IO_SCH 의 ScOrderRejectCheck 가 작업을 되돌린 뒤 지운다.
-                //   여기서 지우면 IO_SCH 가 보기 전에 크레인 상태가 한 번 바뀌는 것만으로 표시가 사라져 작업이 SC 구동중(21)에 남는다.
-                strSql += CRLF + "        ,OD_RQ_FLAG              = CASE WHEN OD_RQ_FLAG = 'F' THEN 'F' ELSE 'N' END ";
+                // @.'F'(수령 대기)와 'A'(받았다. IO_SCH 가 작업을 21 로 올리기 전)는 여기서 지우지 않는다. (2026-12-10)
+                //   'F' 는 ScPendingOrderCheck / DELFK 가, 'A' 는 IO_SCH 의 ScOrderAcceptCheck 가 지운다.
+                strSql += CRLF + "        ,OD_RQ_FLAG              = CASE WHEN OD_RQ_FLAG IN ('F', 'A') THEN OD_RQ_FLAG ELSE 'N' END ";
                 if (m_blHostSendYN == true)
                 {
                     strSql += CRLF + "        ,HOST_SEND_YN             = 'N'               ";
@@ -2045,6 +2092,11 @@ namespace WCS_TASK_SC
                     strSql += CRLF + "       ,ITN_LUGG_FK1 = '0'    ";
                     strSql += CRLF + "       ,ITN_LUGG_FK2 = '0'    ";
                 }
+                // @.작업자가 크레인 데이터를 지우면 크레인이 들고 있던 지시도 없는 것이다. 수령 대기를 푼다. (2026-12-10)
+                if (CMD_RQ_ID == "DELFK1" || CMD_RQ_ID == "DELFK2" || CMD_RQ_ID == "DELFK12")
+                {
+                    strSql += CRLF + "       ,OD_RQ_FLAG = CASE WHEN OD_RQ_FLAG = 'F' THEN 'N' ELSE OD_RQ_FLAG END ";
+                }
                 strSql += CRLF + " WHERE WH_TYP = :WH_TYP           ";
                 strSql += CRLF + "   AND PLC_NO = :PLC_NO           ";
                 strSql += CRLF + "   AND SC_NO = :SC_NO             ";
@@ -2096,10 +2148,224 @@ namespace WCS_TASK_SC
         }
 
         /*
+         * ScPendingOrderCheck : 수령 대기(OD_RQ_FLAG 'F') 중인 지시를 지켜본다. (2026-12-10)
+         *
+         *   시간 제한은 없다. 크레인이 에러를 풀고 들고 있던 지시를 실행하는 것은 몇 분 뒤일 수 있다.
+         *   대기는 D112 가 지시한 번호와 달라서 생긴 것이므로, 같아지는 순간이 곧 받은 순간이다.
+         *   (작업중인 모습을 놓치고 완료만 보더라도 D112 는 그대로라 여기서 잡힌다. 완료 처리는 IO_SCH 가 전처럼 한다)
+         */
+        private void ScPendingOrderCheck()
+        {
+            string strTitle = "[ScPendingOrderCheck]";
+            try
+            {
+                if (unchecked(Environment.TickCount - m_nPendChkTick) < 300) return;
+                m_nPendChkTick = Environment.TickCount;
+
+                DataTable dt = new DataTable();
+                strSql = "";
+                strSql += CRLF + "SELECT LUGG_NO_FK1_OD, LUGG_NO_FK2_OD, USE_FK_OD     ";
+                strSql += CRLF + "  FROM SC_DATA                                       ";
+                strSql += CRLF + " WHERE WH_TYP = :WH_TYP                              ";
+                strSql += CRLF + "   AND PLC_NO = :PLC_NO                              ";
+                strSql += CRLF + "   AND SC_NO  = :SC_NO                               ";
+                strSql += CRLF + "   AND OD_RQ_FLAG = 'F'                              ";
+                strSql += CRLF + "   AND OD_RQ_YN   = 'N'                              ";
+                m_msQPlc._pBdb.mComMain.CommandType = CommandType.Text;
+                m_msQPlc._pBdb.mComMain.Parameters.Clear();
+                m_msQPlc._pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR, 255).Value = m_strWh_typ;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("PLC_NO", DbLang.VARCHAR, 255).Value = m_strPlc_No;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("SC_NO", DbLang.VARCHAR, 255).Value = m_strScNo;
+                if (m_msQPlc._pBdb.ExcuteQry(dt, strSql) <= 0) { m_nPendIdleTick = 0; return; }
+
+                int nLugg1 = Convert.ToInt32("0" + dt.Rows[0]["LUGG_NO_FK1_OD"].ToString().Trim());
+                int nLugg2 = Convert.ToInt32("0" + dt.Rows[0]["LUGG_NO_FK2_OD"].ToString().Trim());
+                int nUseFk = Convert.ToInt32("0" + dt.Rows[0]["USE_FK_OD"].ToString().Trim());
+                string strHead = strTitle + " SC_NO : [" + m_strScNo + "], 작업번호 : [" + nLugg1.ToString("0000") + "], ";
+
+                if ((nLugg1 != 0 || nLugg2 != 0) && OdTaken(nUseFk, nLugg1, nLugg2))
+                {
+                    int nJob = CountWaitingJob(nLugg1, nLugg2);
+                    if (nJob < 0) return;           // 조회 실패 - 다음에 다시
+                    if (nJob > 0)
+                    {
+                        if (!UpdateSC_OD_RQ_YN(nLugg1.ToString("0000"), nLugg2.ToString("0000"))) return;
+                        m_strLogMsg = strHead + "수령 대기하던 지시를 크레인이 받았다. " + OdRdText();
+                    }
+                    else
+                    {
+                        // 작업이 이미 정리됐다(강제완료 / 삭제). 내부 작업번호를 적으면 지울 사람이 없어 그 호기가 계속 막힌다.
+                        if (!ClearPending()) return;
+                        m_strLogMsg = strHead + "크레인이 이미 정리된 작업의 지시를 받았다. 내부 작업번호를 적지 않는다. " + OdRdText();
+                    }
+                    m_nOdFailCount = 0;
+                    m_nPendIdleTick = 0;
+                    MakeMsg_Imp(m_strLogMsg, m_nThNo);
+                    InsertWcsLogPgr(m_strScNo, m_strLogMsg);
+                    return;
+                }
+
+                if (!m_bRdIdle) { m_nPendIdleTick = 0; return; }
+                if (m_nPendIdleTick == 0) { m_nPendIdleTick = Environment.TickCount | 1; return; }
+                if (unchecked(Environment.TickCount - m_nPendIdleTick) < m_nOdReleaseMs) return;
+
+                if (!ClearPending()) return;
+                m_nPendIdleTick = 0;
+                m_strLogMsg = strHead + "크레인이 정상 대기인데 받지 않았다. 지시를 들고 있지 않은 것으로 보고 대기를 푼다. 다시 지시한다. " + OdRdText();
+                MakeMsg_Error(m_strLogMsg, m_nThNo);
+                InsertWcsLogPgr(m_strScNo, m_strLogMsg);
+            }
+            catch (Exception ex)
+            {
+                MakeMsg_Error(strTitle + " " + m_strScNo + " Exception Error " + ex.Message, m_nThNo);
+            }
+        }
+
+        // 그 작업번호의 작업이 아직 지시를 기다리는 중인가. -1 = 조회 실패
+        private int CountWaitingJob(int nLugg1, int nLugg2)
+        {
+            DataTable dt = new DataTable();
+            strSql = "";
+            strSql += CRLF + "SELECT LUGG_NO FROM JOB_MST                          ";
+            strSql += CRLF + " WHERE WH_TYP = :WH_TYP                              ";
+            strSql += CRLF + "   AND JOB_STATUS IN ('10', '11', '20', '21')        ";
+            strSql += CRLF + "   AND LTRIM(BTRIM(LUGG_NO), '0') IN (:LUGG1, :LUGG2) ";
+            m_msQPlc._pBdb.mComMain.CommandType = CommandType.Text;
+            m_msQPlc._pBdb.mComMain.Parameters.Clear();
+            m_msQPlc._pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR, 255).Value = m_strWh_typ;
+            m_msQPlc._pBdb.mComMain.Parameters.Add("LUGG1", DbLang.VARCHAR, 255).Value = (nLugg1 == 0 ? "-" : nLugg1.ToString());
+            m_msQPlc._pBdb.mComMain.Parameters.Add("LUGG2", DbLang.VARCHAR, 255).Value = (nLugg2 == 0 ? "-" : nLugg2.ToString());
+            return m_msQPlc._pBdb.ExcuteQry(dt, strSql);
+        }
+
+        private bool ClearPending()
+        {
+            try
+            {
+                m_msQPlc._pBdb.BeginTrans();
+                strSql = "";
+                strSql += CRLF + "UPDATE SC_DATA SET OD_RQ_FLAG = 'N'                  ";
+                strSql += CRLF + " WHERE WH_TYP = :WH_TYP                              ";
+                strSql += CRLF + "   AND PLC_NO = :PLC_NO                              ";
+                strSql += CRLF + "   AND SC_NO  = :SC_NO                               ";
+                strSql += CRLF + "   AND OD_RQ_FLAG = 'F'                              ";
+                m_msQPlc._pBdb.mComMain.CommandType = CommandType.Text;
+                m_msQPlc._pBdb.mComMain.Parameters.Clear();
+                m_msQPlc._pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR, 255).Value = m_strWh_typ;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("PLC_NO", DbLang.VARCHAR, 255).Value = m_strPlc_No;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("SC_NO", DbLang.VARCHAR, 255).Value = m_strScNo;
+                if (m_msQPlc._pBdb.ExcuteNonQry(strSql) < 0) { m_msQPlc._pBdb.Rollback(); return false; }
+                m_msQPlc._pBdb.Commit();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                m_msQPlc._pBdb.Rollback();
+                MakeMsg_Error("[ClearPending] " + ex.Message, m_nThNo);
+                return false;
+            }
+        }
+
+        /*
+         * LogErr0203 : 0203 이 뜬 순간의 상황을 남긴다. (2026-12-10)
+         *   1) 바로 앞 지시  2) 지금 지시  3) 크레인 상태와 D111 ~ D130  4) 그 호기 작업대(H/S)의 CV 상태
+         *   파일 로그와 WCS 로그(DB) 양쪽에 남긴다. DB 로그는 한 줄이 255 자를 넘으면 잘리므로 나눠 쓴다.
+         */
+        private void LogErr0203()
+        {
+            try
+            {
+                string strLugg = (m_strCurOrderLugg != "" ? m_strCurOrderLugg : m_nRdLuggFk1.ToString("0000"));
+
+                // 같은 지시가 풀렸다가 다시 0203 이 되기를 되풀이하면 60초에 한 번만 남긴다.
+                if (m_strDiagOrder == m_strCurOrder && m_nDiagTick != 0 && unchecked(Environment.TickCount - m_nDiagTick) < 60000)
+                    return;
+                m_strDiagOrder = m_strCurOrder;
+                m_nDiagTick = Environment.TickCount | 1;
+
+                WriteDiag(1, strLugg, "바로 앞 지시 : " + (m_strPrevOrder != "" ? m_strPrevOrder : "기록 없음 (SC TASK 를 켠 뒤 첫 지시)"));
+                WriteDiag(2, strLugg, "지금 지시 : " + (m_strCurOrder != "" ? m_strCurOrder : "기록 없음 (SC TASK 를 켠 뒤 지시한 적 없음)"));
+
+                StringBuilder sb = new StringBuilder();
+                sb.Append("크레인 온라인=" + ((m_byRdRaw[1] << 8) + m_byRdRaw[0]) + " 자동=" + m_byRdRaw[10] + " 동작=" + Word(101) + " 액티브=" + Word(109)
+                        + " 완료=" + Word(110) + " 화물=" + m_byRdRaw[11] + " 주행=" + Word(102) + " 승강=" + Word(103) + " 에러=" + Word(105).ToString("0000")
+                        + " D111~130=");
+                for (int d = 111; d <= 130; d++)
+                    sb.Append((d == 111 ? "" : ",") + Word(d));
+                WriteDiag(3, strLugg, sb.ToString());
+
+                DataTable dt = new DataTable();
+                strSql = "";
+                strSql += CRLF + "SELECT H.HS_NO, H.HS_MC_NO, C.SENSOR0_DATA_RD, C.LUGG_NO_RD, C.JOB_TYP_RD, C.AUTO_MODE_RD, C.ERROR_CODE ";
+                strSql += CRLF + "     , C.STOHS_READY_RD, C.RETHS_READY_RD, C.TR_PAUSE_RD, C.TR_PAUSE_OD ";
+                strSql += CRLF + "  FROM SC_HS_DEF H                                                      ";
+                strSql += CRLF + "  LEFT JOIN CV_DATA C ON C.WH_TYP = H.WH_TYP AND C.MC_NO = H.HS_MC_NO    ";
+                strSql += CRLF + " WHERE H.WH_TYP = :WH_TYP AND H.SC_NO = :SC_NO                          ";
+                strSql += CRLF + " ORDER BY H.HS_NO                                                       ";
+                m_msQPlc._pBdb.mComMain.CommandType = CommandType.Text;
+                m_msQPlc._pBdb.mComMain.Parameters.Clear();
+                m_msQPlc._pBdb.mComMain.Parameters.Add("WH_TYP", DbLang.VARCHAR, 255).Value = m_strWh_typ;
+                m_msQPlc._pBdb.mComMain.Parameters.Add("SC_NO", DbLang.VARCHAR, 255).Value = m_strScNo;
+                int nCnt = m_msQPlc._pBdb.ExcuteQry(dt, strSql);
+
+                // 한 줄(250자)에 네 작업대가 들어가게 짧게 쓴다. 번호 1:1층입고 2:1층출고 3:3층입고 4:3층출고
+                StringBuilder sbHs = new StringBuilder("H/S");
+                for (int i = 0; i < nCnt; i++)
+                {
+                    DataRow r = dt.Rows[i];
+                    sbHs.Append(" | " + r["HS_NO"].ToString().Trim().TrimStart('0') + ":TR" + r["HS_MC_NO"].ToString().Trim()
+                              + " 센서" + Num(r["SENSOR0_DATA_RD"]) + " 작번" + Num(r["LUGG_NO_RD"])
+                              + " 자동" + Num(r["AUTO_MODE_RD"]) + " 에러" + Num(r["ERROR_CODE"])
+                              + " 입고R" + Num(r["STOHS_READY_RD"]) + " 출고R" + Num(r["RETHS_READY_RD"])
+                              + " 정지" + Num(r["TR_PAUSE_RD"]) + "/" + Num(r["TR_PAUSE_OD"]));
+                }
+                if (nCnt <= 0) sbHs.Append(" | 조회 결과 없음");
+                WriteDiag(4, strLugg, sbHs.ToString());
+            }
+            catch (Exception ex)
+            {
+                MakeMsg_Error("[LogErr0203] " + m_strScNo + " " + ex.Message, m_nThNo);
+            }
+        }
+
+        // 앞의 0 을 뗀 값. 비었으면 "-"
+        private static string Num(object o)
+        {
+            string s = (o == null || o == DBNull.Value) ? "" : o.ToString().Trim();
+            if (s == "") return "-";
+            string t = s.TrimStart('0');
+            return t == "" ? "0" : t;
+        }
+
+        // 방금 읽은 크레인 값의 D(n). D95 부터 읽었다.
+        private int Word(int nD)
+        {
+            int i = (nD - 95) * 2;
+            return (m_byRdRaw[i + 1] << 8) + m_byRdRaw[i];
+        }
+
+        private void WriteDiag(int nPart, string strLugg, string strBody)
+        {
+            const int MAX = 250;
+            string strHead = "[0203 기록 " + nPart + "/4] SC " + m_strScNo + " 작업번호 : [" + strLugg + "] ";
+            int nPos = 0;
+            while (nPos < strBody.Length)
+            {
+                string strMsg = strHead + (nPos == 0 ? "" : "(이어서) ");
+                int nLen = Math.Min(MAX - strMsg.Length, strBody.Length - nPos);
+                strMsg += strBody.Substring(nPos, nLen);
+                nPos += nLen;
+                MakeMsg_Error(strMsg, m_nThNo);
+                InsertWcsLogPgr(m_strScNo, strMsg);
+            }
+        }
+
+        /*
          * UpdateSC_OD_REJECT : 크레인이 지시를 받지 않았다.
          *   OD_RQ_YN 을 'N' 으로 내려 같은 지시를 다시 쓰지 않게 하고, OD_RQ_FLAG 를 'F' 로 적는다.
          *   내부 작업번호(ITN_LUGG_FK1/2)는 건드리지 않는다. (크레인이 들고 있지 않은 번호를 적지 않는다)
-         *   IO_SCH 의 ScOrderRejectCheck 가 'F' 를 보고 작업을 지시 전 상태로 되돌린 뒤 'N' 으로 지운다.
+         *   'F' 는 "수령 대기" 다. 작업 상태는 지시 전 그대로이고, 그동안 이 호기에는 새 지시가 나가지 않는다.
+         *   ScPendingOrderCheck 가 계속 지켜보다가 푼다. (2026-12-10. 전에는 IO_SCH 가 작업을 되돌리고 바로 지웠다)
          */
         public bool UpdateSC_OD_REJECT()
         {
@@ -2182,7 +2448,7 @@ namespace WCS_TASK_SC
                 strSql += CRLF + "       ,ITN_LUGG_FK1 = :ITN_LUGG_FK1          ";
                 strSql += CRLF + "       ,ITN_LUGG_FK2 = :ITN_LUGG_FK2          ";
                 strSql += CRLF + "       ,WRITE_UPD_DT = " + DbLang.SYSDATE + " ";
-                strSql += CRLF + "       ,OD_RQ_FLAG   = 'Y'                    ";
+                strSql += CRLF + "       ,OD_RQ_FLAG   = 'A'                    ";   // 받았다. IO_SCH 가 작업을 21 로 올리고 지운다 (2026-12-10)
                 strSql += CRLF + " WHERE WH_TYP = :WH_TYP                       ";
                 strSql += CRLF + "   AND PLC_NO = :PLC_NO                       ";
                 strSql += CRLF + "   AND SC_NO = :SC_NO                         ";

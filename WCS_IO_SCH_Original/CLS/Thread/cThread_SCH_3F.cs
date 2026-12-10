@@ -172,7 +172,7 @@ namespace TSK_COMM_IOSCH
 
                     // ── 크레인(SC) : 레거시 CSc::StoreRoutine(RANK_3) / RetrieveRoutine(RANK_4)
                     RunSchFunc(ScCompleteCheck3);       // 크레인 작업 완료 -> 29 (3층 지시만, 2026-11-11)
-                    RunSchFunc(ScOrderRejectCheck);     // SC reject -> job back (2026-12-08)
+                    RunSchFunc(ScOrderAcceptCheck);     // SC accepted -> job 21 (2026-12-10)
 
                     // @.팔렛트 매거진(트랙 301 = 스테이션 207) 공파레트 입고 요청.
                     //   질의가 없는 컬럼(CD.STN_NO)을 짚고 있어 돌 수 없었고 호출도 막아

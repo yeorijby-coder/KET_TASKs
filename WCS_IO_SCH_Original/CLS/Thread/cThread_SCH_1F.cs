@@ -293,7 +293,7 @@ namespace TSK_COMM_IOSCH
 
 
                     RunSchFunc(ScCompleteCheck);        // 크레인 작업 완료 -> 29
-                    RunSchFunc(ScOrderRejectCheck);     // SC reject -> job back (2026-12-08)
+                    RunSchFunc(ScOrderAcceptCheck);     // SC accepted -> job 21 (2026-12-10)
 
                     RunSchFunc(CopyTrackData2);         // 이음새 352→631 작업 데이터 복사
                     RunSchFunc(DeleteTrackData2);       // 이음새 352 작업 데이터 삭제

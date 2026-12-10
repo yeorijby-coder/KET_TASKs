@@ -169,7 +169,7 @@ namespace TSK_COMM_IOSCH
 
                     // ── 크레인(SC) : 레거시 CSc::StoreRoutine(RANK_1) / RetrieveRoutine(RANK_2)
                     RunSchFunc(ScCompleteCheck4);       // 크레인 작업 완료 -> 29
-                    RunSchFunc(ScOrderRejectCheck);     // SC reject -> job back (2026-12-08)
+                    RunSchFunc(ScOrderAcceptCheck);     // SC accepted -> job 21 (2026-12-10)
                     /*
                      * @.출고 H/S 쓰기 지연 줄이기 (2026-10-16)
                      *   크레인 완료(29)를 본 바로 그 주기에 출고 H/S 목적지 쓰기까지 낸다.
@@ -782,8 +782,8 @@ namespace TSK_COMM_IOSCH
                 }
 
                 // 이어받을 CV_RETHS_PLC 가 HS_TRACK_NO 로 BOX 출고 H/S 트랙을 찾는다
-                if (UPDATE_JOB_DATA(ST_SC_RUN, strLUGG_NO, strWH_TYP, strJOB_TYP, ref pRTN_MSG,
-                                    "0", "0", strHS_MC_NO, "0", "0", strLUGG_NO_FK2) == false)
+                // @.작업 상태는 여기서 21 로 올리지 않는다. 크레인이 받은 뒤에 ScOrderAcceptCheck 가 올린다. (2026-12-10)
+                if (MarkJobOrdered(strLUGG_NO, strWH_TYP, ref pRTN_MSG, strHS_MC_NO, "0", strLUGG_NO_FK2) == false)
                 {
                     _pBdb.Rollback();
                     return false;
@@ -802,10 +802,10 @@ namespace TSK_COMM_IOSCH
                 }
 
                 /*
-                 * 포크#2 작업도 같이 구동중으로 돌린다.
+                 * 포크#2 작업에도 같이 적는다. (21 로 올리는 것은 둘 다 ScOrderAcceptCheck 가 한다. 2026-12-10)
                  *
-                 *   한 번의 크레인 동작으로 둘이 함께 나가므로, 한쪽만 돌려 두면
-                 *   다음 주기에 그 작업이 다시 후보로 올라와 또 지시된다.
+                 *   한 번의 크레인 동작으로 둘이 함께 나간다. 지시가 나가 있는 동안에는
+                 *   그 호기에 새 지시가 나가지 않으므로 다시 지시되지 않는다.
                  *
                  *   H/S 트랙은 서로 다르다. 포크#1 은 410, 포크#2 는 짝 H/S(411) 에
                  *   내려놓는다. 이어받는 CV_RETHS_PLC 가 HS_TRACK_NO 로 트랙을
@@ -816,8 +816,7 @@ namespace TSK_COMM_IOSCH
                  */
                 if (strLUGG_NO_FK2 != "0")
                 {
-                    if (UPDATE_JOB_DATA(ST_SC_RUN, strLUGG_NO_FK2, strWH_TYP, strJOB_TYP, ref pRTN_MSG,
-                                        "0", "0", strPAIR_HS, "0", "0", strLUGG_NO) == false)
+                    if (MarkJobOrdered(strLUGG_NO_FK2, strWH_TYP, ref pRTN_MSG, strPAIR_HS, "0", strLUGG_NO) == false)
                     {
                         _pBdb.Rollback();
                         return false;
@@ -838,7 +837,7 @@ namespace TSK_COMM_IOSCH
                 }
                 _pBdb.Commit();
                 TurnDone(strSC_NO, false, TURN_RANK_RET_BOX);   // 방금 출고를 냈다 - 다음은 입고 차례
-                InsertLog(SCH_WH_TYP, pRTN_MSG, "", "", strLUGG_NO, ST_SC_RUN, strHS_MC_NO, strSC_NO);
+                InsertLog(SCH_WH_TYP, pRTN_MSG, "", "", strLUGG_NO, ST_SC_WAIT, strHS_MC_NO, strSC_NO);
                 return true;
             }
             catch (Exception ex)

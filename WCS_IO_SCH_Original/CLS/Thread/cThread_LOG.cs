@@ -82,11 +82,11 @@ namespace TSK_COMM_IOSCH
         { return ScDualStoreRetry(WH_PLT, strPLC_NO, ref pRTN_MSG); }
         public bool ScDualStoreRetryBox(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
         { return ScDualStoreRetry(WH_BOX, strPLC_NO, ref pRTN_MSG); }
-        // @.크레인이 받지 않은 지시 되돌리기 (2026-12-08)
-        public bool ScOrderRejectPlt(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
-        { return ScOrderRejectCheck(WH_PLT, strPLC_NO, ref pRTN_MSG); }
-        public bool ScOrderRejectBox(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
-        { return ScOrderRejectCheck(WH_BOX, strPLC_NO, ref pRTN_MSG); }
+        // @.크레인이 받은 지시의 작업을 21 로 올린다 (2026-12-10)
+        public bool ScOrderAcceptPlt(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
+        { return ScOrderAcceptCheck(WH_PLT, strPLC_NO, ref pRTN_MSG); }
+        public bool ScOrderAcceptBox(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
+        { return ScOrderAcceptCheck(WH_BOX, strPLC_NO, ref pRTN_MSG); }
         public bool RackToRackCommon(string strWH_TYP, string strPLC_NO, ref string pRTN_MSG)
         { return RACK_TO_RACK_ROUTINE(WH_PLT, "[RackToRackCheck]", ref pRTN_MSG, true); }
 
@@ -162,8 +162,8 @@ namespace TSK_COMM_IOSCH
                     RunSchFunc(AcceptPlt);          // 신규 작업 접수 (파렛트 창고)
                     RunSchFunc(AcceptBox);          // 신규 작업 접수 (P-BOX 창고)
                     RunSchFunc(RackToRackCommon);   // 랙투랙 지시 20 -> 21
-                    RunSchFunc(ScOrderRejectPlt);   // SC reject -> job back (2026-12-08)
-                    RunSchFunc(ScOrderRejectBox);
+                    RunSchFunc(ScOrderAcceptPlt);   // SC accepted -> job 21 (2026-12-10)
+                    RunSchFunc(ScOrderAcceptBox);
 
                     // 이중입고 / 공출고 재지정 뒤처리 : 1초마다
                     if (unchecked(Environment.TickCount - nLastDualRetry) >= 1000)
